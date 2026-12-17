@@ -215,6 +215,8 @@ examples/             OpenCore 配置片段和测试机的 config.plist（已去
 
 ## 致谢
 
+- 由 [Radahn93](https://github.com/Radahn93) 与 Anthropic 的 AI 模型 Claude 合作完成：Radahn93 确定方向，并在真机上测试每一个版本；
+  Claude 负责逆向分析、编写代码和文档，以及代码审计。
 - acidanthera 的 [Lilu](https://github.com/acidanthera/Lilu) 和 [MacKernelSDK](https://github.com/acidanthera/MacKernelSDK)。
 - Linux `drivers/thunderbolt` 的 ICM 驱动，作为协议参考（没有复制代码）。
 - "只做转译"的思路受 nullmoth 的 nvidia-macos-driver 启发。

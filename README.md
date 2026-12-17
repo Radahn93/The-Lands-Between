@@ -245,6 +245,9 @@ Chinese. Please read [CONTRIBUTING.md](CONTRIBUTING.md) first. Security issues g
 
 ## Credits
 
+- Built by [Radahn93](https://github.com/Radahn93) together with Claude, Anthropic's AI model:
+  Radahn93 set the direction and tested every build on real hardware; Claude did the reverse
+  engineering, wrote the code and the documentation, and ran the audits.
 - [Lilu](https://github.com/acidanthera/Lilu) and [MacKernelSDK](https://github.com/acidanthera/MacKernelSDK) by acidanthera.
 - The Linux `drivers/thunderbolt` ICM driver, used as the protocol reference (no code copied).
 - The idea of a translation-only kext was inspired by nullmoth's nvidia-macos-driver.
