@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15   # macos-14 was retired on 2026-11-02
+    runs-on: macos-15-intel   # x86_64 runner: native for the x86_64 kext; the arm64 macOS pool has long queues
     steps:
       - uses: actions/checkout@v4
 
