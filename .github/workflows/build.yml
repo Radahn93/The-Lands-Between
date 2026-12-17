@@ -5,13 +5,14 @@ on:
     branches: [main]
     tags: ['v*']
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-15   # macos-14 was retired on 2026-11-02
     steps:
       - uses: actions/checkout@v4
 
