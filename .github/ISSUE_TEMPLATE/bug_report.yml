@@ -1,0 +1,62 @@
+name: Bug report / 问题报告
+description: Something does not work as described / 功能与描述不符
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please boot with `-tbxdiag`, reproduce the problem and run `tools/collect.sh` first.
+        **Do not post SMBIOS serial numbers, MLB, ROM or system UUID.** Check the report for identifiers before attaching it.
+        请先加 `-tbxdiag` 启动、复现问题并运行 `tools/collect.sh`。
+        **不要公开 SMBIOS 序列号、MLB、ROM 或系统 UUID。** 附报告前请先检查里面的硬件标识。
+  - type: input
+    id: machine
+    attributes:
+      label: Machine / 机器
+      placeholder: e.g. Intel NUC8i5BEK, SMBIOS Macmini8,1
+    validations:
+      required: true
+  - type: input
+    id: controller
+    attributes:
+      label: Thunderbolt controller NHI PCI ID / 雷电控制器 NHI PCI ID
+      placeholder: e.g. 8086:15d9
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version and build / macOS 版本和版本号
+      placeholder: e.g. 15.8.3 (24H241)
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: TBICMBridge and Lilu versions / TBICMBridge 和 Lilu 版本
+      placeholder: e.g. TBICMBridge 0.1.0, Lilu 1.7.2
+    validations:
+      required: true
+  - type: input
+    id: bootargs
+    attributes:
+      label: boot-args
+  - type: textarea
+    id: steps
+    attributes:
+      label: What you did and what happened / 操作步骤和结果
+      description: Cold boot, hot-plug, unplug, sleep / wake, reboot with a device … / 冷启动、热插拔、拔出、睡眠唤醒、接着设备重启……
+    validations:
+      required: true
+  - type: textarea
+    id: ioreg
+    attributes:
+      label: "`ioreg -l -r -c IOThunderboltController | grep -A60 '\"TBICMBridge\"'`"
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: collect.sh report / collect.sh 报告
+      description: Attach the folder as a zip after removing what you do not want to share. / 删掉不想公开的内容后，把目录打包成 zip 附上。

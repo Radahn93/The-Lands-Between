@@ -1,0 +1,260 @@
+# The Lands Between
+
+English | [简体中文](README.zh-CN.md)
+
+[![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)](LICENSE)
+![macOS 14–15, x86_64](https://img.shields.io/badge/macOS-14%E2%80%9315%20x86__64-lightgrey.svg)
+![Lilu plugin](https://img.shields.io/badge/Lilu-plugin-orange.svg)
+![Status: experimental](https://img.shields.io/badge/status-experimental-yellow.svg)
+
+**The Lands Between** is the home of **TBICMBridge**, a Lilu plugin that lets macOS's own Thunderbolt
+stack run on an Intel Alpine Ridge controller while the controller's firmware connection manager (ICM)
+stays in charge.
+
+> [!WARNING]
+> Experimental kernel extension, developed and tested on one machine. It patches Apple kernel code
+> at run time. Keep a known-good EFI on a USB stick before you try it.
+
+## Contents
+
+- [Why "The Lands Between"](#why-the-lands-between)
+- [The problem](#the-problem)
+- [The idea: translate, don't take over](#the-idea-translate-dont-take-over)
+- [Development approach](#development-approach)
+- [Status](#status)
+- [Requirements and limits](#requirements-and-limits)
+- [Install](#install)
+- [Boot arguments](#boot-arguments)
+- [Diagnostics](#diagnostics)
+- [Build from source](#build-from-source)
+- [Repository layout](#repository-layout)
+- [Contributing](#contributing)
+- [Credits](#credits)
+- [License](#license)
+
+## Why "The Lands Between"
+
+In *Elden Ring*, the Lands Between is the world where the whole story unfolds. The name describes
+what this project does: it lives on the border between two rulers. On one side, Apple's
+IOThunderboltFamily believes it is the connection manager; on the other, Intel's ICM firmware
+actually controls the hardware. Neither is overthrown. TBICMBridge stands in the land between them
+and translates, so each side keeps believing it is in charge.
+
+The project is called The Lands Between. The kext inside keeps its technical name, **TBICMBridge**
+(Thunderbolt ICM Bridge), so the boot arguments (`-tbx…`), the IORegistry key and the OpenCore entry
+stay short and stable.
+
+## The problem
+
+On a real Mac the Thunderbolt controller runs without firmware connection management: macOS itself
+is the connection manager. On most PCs (Intel NUCs, many desktop boards) the Alpine Ridge controller
+boots with Intel's ICM firmware in charge. macOS sends its first control packet, never gets an
+answer, and System Information says *"Thunderbolt/USB4: No drivers are loaded"*. PCIe devices still
+work because the ICM builds the tunnels, but macOS never sees the bus, its ports or the devices.
+
+## The idea: translate, don't take over
+
+Neither side is replaced. The ICM keeps doing the real work (tunnels, link management) and Apple's
+IOThunderboltFamily keeps believing it is the connection manager. TBICMBridge sits on the control
+channel between them and **only translates**:
+
+| Apple's IOThunderboltFamily does | TBICMBridge does |
+|---|---|
+| reads router / adapter config space | passes the read to the hardware unchanged |
+| writes config space (paths, hop tables, adapter enables, TMU, LC …) | keeps the write away from the hardware and records the bits Apple changed in a shadow copy, so Apple reads back what it wrote |
+| sends Reset / CM override / Prepare-to-sleep | completes them itself as successful |
+| waits for plug events | turns ICM *device connected / disconnected* events into an Apple rescan |
+| knows nothing about the ICM | performs the ICM handshake (`DRIVER_READY`) and unloads the ICM before sleep and shutdown |
+
+```mermaid
+flowchart LR
+    A["Apple IOThunderboltFamily<br/>(software connection manager)"] -->|control packets| TX["TBICMBridge<br/>TX hook"]
+    TX -->|"reads, writes turned into reads,<br/>ICM commands"| NHI["NHI ring 0"]
+    NHI --> ICM["Intel ICM firmware<br/>(real connection manager)"]
+    ICM --> NHI
+    NHI -->|"responses, ICM events"| RX["TBICMBridge<br/>RX hook"]
+    RX -->|"read data with shadow applied,<br/>completed writes, rescans"| A
+```
+
+Tunnels stay with the ICM. PCIe hot-plug keeps going through your existing ACPI hot-plug setup.
+
+## Development approach
+
+The project was built evidence-first: find exactly where Apple's stack stops, read Apple's binary
+instead of guessing, change as little as possible, and let the hardware confirm or reject one
+hypothesis at a time. The full account, with every test round, is in
+[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+
+1. **Find exactly where it stops.** Apple's drivers load and the controller object exists, but no
+   router object is ever created, and the NHI reports 8 packets sent and 0 received. Those 8 packets
+   are Apple's first read of the root router header plus retries. Linux's ICM driver explains why:
+   the ICM answers the host only after a `DRIVER_READY` command, which Apple's stack never sends.
+2. **Read Apple's code, not guesses.** Since macOS 11 the drivers exist only inside the boot kernel
+   collection. [`tools/kcextract.py`](tools/kcextract.py) extracts a single kext from it with chained
+   fixups resolved and kernel symbols attached, so a disassembler shows IOThunderboltFamily with its
+   9,251 C++ symbols. Every hook point, packet field and function signature used here comes from that
+   code.
+3. **Hook the narrowest points.** All of Apple's control traffic passes
+   `IOThunderboltControlPath::checkPacketUnderSizeLimit` (after a frame is built, before it is queued)
+   and `IOThunderboltControlPath::rxCommandCallback`. Two hooks see every packet; the rest of Apple's
+   stack runs unmodified.
+4. **Change as little as possible and fail safe.** Reads stay real. A write becomes a read of the same
+   address plus a per-bit shadow. ICM commands ride on one of Apple's own command objects, so they
+   queue with Apple's traffic instead of competing for the ring. No structure offsets, every Apple
+   function resolved by name; if anything is missing the plugin stays in pass-through and macOS
+   behaves as if it were not installed.
+5. **One hypothesis per test round, with the evidence built into the driver.** Counters, a lifecycle
+   log and an optional packet trace are published in the IORegistry, and
+   [`tools/collect.sh`](tools/collect.sh) captures a round. Each round confirmed or rejected one
+   hypothesis and produced one fix, for example: write responses carry the responder's port, not the
+   requested one; Apple waits for a PCI bridge that the single-port controller does not have; Apple
+   signals GO2SX before the ICM is unloaded; at power-on the ICM is still busy with an attached device.
+6. **Audit against the binary before release.** Two independent audits checked every wrapper's
+   signature against Apple's code, replaced fixed offsets with Apple's accessors, removed kernel
+   pointers from user-readable output, and made the derived Domain UUID irreversible.
+
+Technical reference (hook table, translation rules, sleep sequence, boot-time injection chain):
+[docs/DESIGN.md](docs/DESIGN.md).
+
+## Status
+
+| | |
+|---|---|
+| Machine | Intel NUC8i5BEK (Bean Canyon), SMBIOS `Macmini8,1` |
+| Controller | Alpine Ridge C 2C / JHL6340 (NHI `8086:15d9`) |
+| macOS | 15.8.3 (24H241), IOThunderboltFamily 9.3.3, AppleThunderboltNHI 7.2.81 |
+| Boot loader | OpenCore with Lilu 1.7.2 ([example config](examples/README.md)) |
+| Device | Samsung Portable SSD X5 (Thunderbolt 3) |
+
+Verified with 0.1.0 on that machine:
+
+- System Information shows the Thunderbolt bus (vendor, device name, UID, firmware version, port)
+  and the attached device.
+- Hot-plug and unplug, also after sleep; Apple's `Generation` counter settles after every change.
+- Sleep and wake with and without a device attached; `lateSleep` takes about 0.2 s.
+- Rebooting with the device attached (root switch creation retried while the ICM is still
+  enumerating).
+- A Domain UUID derived from the machine, identical across reboots.
+
+### Screenshots
+
+Without TBICMBridge this page says *"Thunderbolt/USB4: No drivers are loaded"*. With 0.1.0 and a
+Samsung Portable SSD X5 attached:
+
+![System Information: Thunderbolt bus with a Samsung Portable SSD X5 attached](docs/images/system-information-device.png)
+
+With no device attached:
+
+![System Information: Thunderbolt bus, no device connected](docs/images/system-information-no-device.png)
+
+UIDs, the Domain UUID and the computer name are masked.
+
+## Requirements and limits
+
+- Alpine Ridge NHI only: `8086:1575`, `1577`, `15bf`, `15d2`, `15d9`. Titan Ridge uses a different
+  `DRIVER_READY` layout and is refused (the plugin stays in pass-through).
+- macOS 14 Sonoma – 15 Sequoia (Darwin 23–24); only 15.8.3 has been tested. Lilu will not start the
+  plugin on other versions unless you add `-tbxbeta`.
+- ICM security level 0 or 1 (devices are approved automatically in SL1). SL2 (secure connect) and SL3
+  are not implemented.
+- PCIe hot-plug must already work through ACPI on your machine; TBICMBridge does not replace it.
+- Not tested: docks, hubs, daisy chains, Thunderbolt 4 hubs on an Alpine Ridge host, DisplayPort
+  tunnels. A device chained behind a dock may need the "hidden adapter" handling extended to each
+  level; logs are welcome.
+- Not supported: Thunderbolt networking / Mac-to-Mac (XDomain), Target Disk Mode.
+
+## Install
+
+1. Back up your working EFI to a USB stick.
+2. Download `TBICMBridge-<version>-RELEASE.zip` from the Releases page (or [build it](#build-from-source))
+   and put `TBICMBridge.kext` into `EFI/OC/Kexts/`.
+3. In `config.plist` → `Kernel` → `Add`, add an entry **right after Lilu**
+   ([`examples/Kernel-Add-snippet.plist`](examples/Kernel-Add-snippet.plist)):
+   `BundlePath = TBICMBridge.kext`, `ExecutablePath = Contents/MacOS/TBICMBridge`,
+   `PlistPath = Contents/Info.plist`, `MinKernel = 23.0.0`, `MaxKernel = 24.99.99`, `Enabled = true`.
+4. Reboot and open System Information → Thunderbolt/USB4.
+
+To turn it off without removing it, add the boot-arg `-tbxoff`, or boot into Safe Mode (hold Shift):
+the plugin does not start in Safe Mode. To remove it, delete the `Kernel → Add` entry and the kext.
+
+## Boot arguments
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `-tbxoff` | – | do not start at all (Lilu) |
+| `-tbxdiag` | off | diagnostics: logging-only hooks, per-write log lines, packet trace in the IORegistry |
+| `-tbxdbg` | off | every control packet to the kernel log (very verbose) |
+| `tbxmode=0` | 1 | 0 = count and trace only, change nothing, no ICM handshake |
+| `tbxwr=` | 1 | 0 = shadow every write; 1 = let the EEPROM bit-bang registers through (needed for device names); 2 = let every write through (**diagnostic only**) |
+| `tbxshadow=` | 0 | 0 = pin only the bits Apple changed; 1 = pin the whole dword |
+| `tbxunpin=` | 32 | give a pinned dword back to the hardware after N reads in a burst (0 = never) |
+| `tbxhide=` | auto | bit mask of host PCIe down adapters to report as inactive (`0x80` = adapter 7) |
+| `-tbxnorescan` | – | do not rescan on ICM events |
+| `-tbxnoapprove` | – | do not auto-approve devices in SL1 |
+| `-tbxnoallowall` | – | do not send the `ALLOW_ALL_DEVS` mailbox command |
+| `-tbxnodefer` | – | keep Apple's original sleep order (GO2SX before the ICM is unloaded) |
+| `-tbxnouuid` | – | do not derive a stable Domain UUID |
+
+## Diagnostics
+
+Everything the plugin knows is published on the controller:
+
+```bash
+ioreg -l -r -c IOThunderboltController | grep -A60 '"TBICMBridge"'
+```
+
+`ICM State` should be `ready`. `Log` holds the last 256 lifecycle lines (handshake, ICM events,
+sleep, root switch retries). For a full report run `tools/collect.sh`; with `-tbxdiag` it also decodes
+the control-packet trace. The report contains hardware identifiers, so read it before you post it.
+
+## Build from source
+
+Needs Xcode or the Command Line Tools, and git.
+
+```bash
+./build.sh            # clones acidanthera/MacKernelSDK and Lilu 1.7.2 into ./deps on first run
+./build.sh debug      # same, with Lilu's DBGLOG enabled
+```
+
+The kext ends up in `build/TBICMBridge.kext`. `DEPS_DIR=` and `BUILD_DIR=` override the dependency
+and output folders. The script checks the Info.plist version rules and lists every undefined symbol.
+GitHub Actions builds every push and attaches the zip to a release when a `v*` tag is pushed
+([`.github/workflows/build.yml`](.github/workflows/build.yml)).
+
+## Repository layout
+
+```
+TBICMBridge/          kext sources
+  kern_tbx.cpp          Lilu entry, symbol resolution, hooks, boot-args
+  tbx_xlate.cpp         TX/RX translation, shadow table, packet trace
+  tbx_icm.cpp           NHI MMIO, ICM mailbox and commands, events, sleep, IORegistry status
+  tbx.hpp, tbx_protocol.hpp   state and Thunderbolt / ICM protocol definitions
+  Info.plist
+build.sh              command-line build (no Xcode project)
+tools/                collect.sh (report), tbxtrace.py (trace decoder), kcextract.py / kcinfo.py (kernel collection tools)
+docs/                 DEVELOPMENT (how it was built), DESIGN (technical reference), English and Chinese
+examples/             OpenCore snippet and the test machine's config.plist (identifiers removed)
+```
+
+## Contributing
+
+Bug reports, logs from other Alpine Ridge machines and pull requests are welcome, in English or
+Chinese. Please read [CONTRIBUTING.md](CONTRIBUTING.md) first. Security issues go through
+[SECURITY.md](SECURITY.md), not public issues. This project follows the
+[Code of Conduct](CODE_OF_CONDUCT.md).
+
+## Credits
+
+- [Lilu](https://github.com/acidanthera/Lilu) and [MacKernelSDK](https://github.com/acidanthera/MacKernelSDK) by acidanthera.
+- The Linux `drivers/thunderbolt` ICM driver, used as the protocol reference (no code copied).
+- The idea of a translation-only kext was inspired by nullmoth's nvidia-macos-driver.
+
+## License
+
+BSD 3-Clause, see [LICENSE](LICENSE).
+
+Not affiliated with or endorsed by Apple or Intel. Apple, macOS and Thunderbolt are trademarks of
+their respective owners. Use at your own risk.
+
+The project name is a tribute to *Elden Ring*. This project is not affiliated with or endorsed by
+FromSoftware or Bandai Namco; Elden Ring is a trademark of its respective owners.

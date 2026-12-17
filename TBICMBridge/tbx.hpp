@@ -1,0 +1,348 @@
+//
+//  tbx.hpp
+//  TBICMBridge
+//
+//  Translation layer between Apple's IOThunderboltFamily (software connection manager)
+//  and an Intel Alpine Ridge controller running its firmware connection manager (ICM).
+//
+//  Apple keeps believing it is the connection manager; the ICM keeps the real control:
+//    * reads          -> passed to the hardware (allowed in ICM mode, Linux does the same)
+//    * writes         -> never reach the hardware; recorded in a shadow copy and returned
+//                        to Apple on read-back
+//    * reset / CM override / prepare-to-sleep requests -> swallowed
+//    * ICM events     -> turned into an IOThunderboltConnectionManager rescan
+//    * ICM commands   -> carried through Apple's own control-path queue (one channel, no races)
+//
+
+#ifndef tbx_hpp
+#define tbx_hpp
+
+#include <Headers/kern_api.hpp>
+#include <Headers/kern_util.hpp>
+#include <Headers/kern_patcher.hpp>
+
+#include <IOKit/IOLib.h>
+#include <IOKit/IOService.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOLocks.h>
+#include <kern/thread_call.h>
+
+#include "tbx_protocol.hpp"
+
+#define TBX_MODULE "tbx"
+// IOLog from a kext that OpenCore injected never reaches `log show` on this machine (observed on
+// 15.8.3: not even Lilu's own lines appear). Every message is therefore also kept in a small ring
+// that is published as "Log" in the TBICMBridge dictionary on IOThunderboltController.
+#define TBXLOG(fmt, ...)  do { tbx::logLine(fmt, ##__VA_ARGS__); SYSLOG(TBX_MODULE, fmt, ##__VA_ARGS__); } while (0)
+#define TBXDBG(fmt, ...)  do { if (tbx::g.verbose) TBXLOG(fmt, ##__VA_ARGS__); } while (0)
+
+namespace tbx {
+
+void initLog();
+void logLine(const char *fmt, ...) __attribute__((format(printf, 1, 2)));   // ring only: safe under spinlocks
+
+// Opaque Apple objects. We never touch their fields; we only hand them back to Apple's own
+// exported functions (resolved by symbol through Lilu).
+struct ControlPath;
+struct ConfigCommand;
+struct TxCommand;
+struct RxCommand;
+struct Controller;
+struct ConnManager;
+struct Eeprom;
+
+// Function pointer table resolved from IOThunderboltFamily (all names verified in 9.3.3).
+struct AppleFns {
+	// IOThunderboltTransmitCommand
+	IOMemoryDescriptor *(*txGetMD)(TxCommand *);
+	uint64_t (*txGetLength)(TxCommand *);
+	void (*txSetLength)(TxCommand *, uint64_t);
+	uint8_t (*txGetEOF)(TxCommand *);
+	void (*txSetEOF)(TxCommand *, uint8_t);
+	void (*txSetSOF)(TxCommand *, uint8_t);
+
+	// IOThunderboltReceiveCommand
+	IOMemoryDescriptor *(*rxGetMD)(RxCommand *);
+	uint64_t (*rxGetRecvLength)(RxCommand *);
+	uint8_t (*rxGetEOF)(RxCommand *);
+
+	// IOThunderboltControlPath
+	void (*cpCompleteCommand)(ControlPath *, ConfigCommand *, int);
+
+	// IOThunderboltConfigCommand
+	uint64_t (*cmdGetRoute)(ConfigCommand *);
+	int (*cmdSetRoute)(ConfigCommand *, uint64_t);
+	int (*cmdSubmitSync)(ConfigCommand *);
+
+	// IOThunderboltConfigReadCommand (used as the carrier for ICM commands)
+	ConfigCommand *(*readWithController)(Controller *);
+	int (*readSetSpace)(ConfigCommand *, uint32_t);
+	int (*readSetLength)(ConfigCommand *, uint32_t);
+	int (*readSetOffset)(ConfigCommand *, uint32_t);
+	int (*readSetPort)(ConfigCommand *, uint32_t);
+	int (*readSetRespMD)(ConfigCommand *, IOMemoryDescriptor *);
+
+	// IOThunderboltController / IOThunderboltConnectionManager
+	ConnManager *(*ctrlGetConnMgr)(Controller *);
+	ControlPath *(*ctrlGetControlPath)(Controller *);
+	void (*cmStartRescan)(ConnManager *);
+
+	// misc
+	uint32_t (*crc32)(const void *, uint32_t);
+	const OSMetaClass *mcController;
+	// root switch retries (optional, all or none)
+	void (*portSetBusy)(void *port, bool busy);   // IOThunderboltPort::setBusyState
+	void *(*cmGetNHIPort)(ConnManager *);         // IOThunderboltConnectionManager::getNHIPort
+	void *(*cmGetRootSwitch)(ConnManager *);      // IOThunderboltConnectionManager::getRootSwitch
+	const OSMetaClass *mcPort;                    // IOThunderboltPort::gMetaClass
+};
+
+// Original function pointers of routed functions.
+struct Originals {
+	// diagnostics (0.1.0-pre.6): scan-count bookkeeping and Apple's sleep sequence, logging only
+	mach_vm_address_t ctrlIncScan {0};
+	mach_vm_address_t ctrlDecScan {0};
+	mach_vm_address_t ctrlIncClientScan {0};
+	mach_vm_address_t ctrlDecClientScan {0};
+	mach_vm_address_t tunIncScan {0};
+	mach_vm_address_t tunDecScan {0};
+	mach_vm_address_t tunIncClientScan {0};
+	mach_vm_address_t tunDecClientScan {0};
+	mach_vm_address_t ctrlSleep {0};
+	mach_vm_address_t nhiT3EarlySleep {0};
+	mach_vm_address_t nhiT3Sleep {0};
+	mach_vm_address_t nhiT3LateSleep {0};
+	mach_vm_address_t nhiSignalGo2Sx {0};
+	mach_vm_address_t nhiWaitOk2Go2Sx {0};
+	mach_vm_address_t nhiEnablePower {0};
+	mach_vm_address_t nhiSetL1Enable {0};
+	mach_vm_address_t nhiBaseSleep {0};
+	mach_vm_address_t halEarlySleep {0};
+	mach_vm_address_t halLateSleep {0};
+
+	mach_vm_address_t checkPacket {0};
+	mach_vm_address_t rxCallback {0};
+	mach_vm_address_t scan {0};
+	mach_vm_address_t rescan {0};
+	mach_vm_address_t wakeScan {0};
+	mach_vm_address_t earlyWakeScan {0};
+	mach_vm_address_t poweredStart {0};
+	mach_vm_address_t lateSleep {0};
+	mach_vm_address_t willShutdown {0};
+	mach_vm_address_t createRootSwitch {0};
+	mach_vm_address_t ctrlStart {0};
+	mach_vm_address_t eepromSetRoute {0};
+	mach_vm_address_t eepromSetCap {0};
+};
+
+enum class IcmState : uint32_t {
+	Unknown = 0,       // not probed yet
+	NotIcm,            // FW_STS.ICM_EN == 0: controller is not in ICM mode -> pure pass-through
+	NotSupported,      // not an Alpine Ridge NHI
+	SafeMode,          // ICM firmware in safe mode
+	NoResponse,        // ICM running but DRIVER_READY got no answer (keep protecting ICM)
+	Ready,             // DRIVER_READY acknowledged
+	Unloaded,          // DRV_UNLOADS sent (system sleep / shutdown)
+};
+
+enum WritePolicy : uint32_t {
+	WriteShadowAll   = 0,  // every write is shadowed
+	WritePassEeprom  = 1,  // EEPROM bit-bang register writes reach the router (DROM reads); rest shadowed
+	WritePassAll     = 2,  // diagnostic: nothing is shadowed (Apple writes hit the hardware!)
+};
+
+enum ShadowMode : uint32_t {
+	ShadowMasked = 0,      // pin only the bits Apple changed (relative to hw at write time)
+	ShadowPure   = 1,      // pin the whole dword (literal "return what it wrote")
+};
+
+struct Stats {
+	uint64_t tx[16];
+	uint64_t rx[16];
+	uint64_t writesShadowed;
+	uint64_t writesPassed;
+	uint64_t requestsSwallowed;
+	uint64_t readsOverlaid;
+	uint64_t shadowAutoUnpinned;
+	uint64_t shadowFull;
+	uint64_t icmCommands;
+	uint64_t icmCommandFailures;
+	uint64_t icmEvents;
+	uint64_t icmStrayResponses;
+	uint64_t rescans;
+	uint64_t approvals;
+	uint64_t txUnmapped;
+	uint64_t kicks;
+	uint64_t readsUnattributed;   // port/hop-space read response that matched no in-flight request
+	uint64_t eepromOps;           // EEPROM bit-bang frames (counted, not traced: thousands per DROM)
+	uint64_t adaptersHidden;      // route-0 adapter-type reads reported inactive (no PCI bridge)
+	uint64_t go2sxDeferred;       // Apple GO2SX requests held until the ICM was unloaded
+	uint64_t rootRetries;         // createRootSwitch retried while the ICM was still busy
+};
+
+struct TraceEntry {
+	uint64_t time;
+	uint64_t route;
+	uint32_t addr;     // CPU-order address dword (or ICM dword0)
+	uint16_t length;   // bytes on the wire
+	uint8_t  pdf;
+	uint8_t  flags;    // TraceFlags
+};
+
+enum TraceFlags : uint8_t {
+	TrTx        = 1 << 0,
+	TrRx        = 1 << 1,
+	TrShadowed  = 1 << 2,  // write converted into a read
+	TrSwallowed = 1 << 3,  // non-write request suppressed
+	TrOverlay   = 1 << 4,  // read response patched from shadow
+	TrIcm       = 1 << 5,  // ICM command / response / event
+	TrConsumed  = 1 << 6,  // never shown to Apple
+};
+
+static constexpr size_t kTraceSize = 1024;
+static constexpr size_t kMaxPending = 8;
+static constexpr size_t kMaxEeprom = 16;
+static constexpr size_t kEventSlots = 8;
+
+struct Pending {
+	ConfigCommand *cmd;
+	uint64_t route;
+	uint32_t sentAddr;       // address dword actually transmitted (CPU order)
+	uint32_t space, port, offset, length;
+	uint8_t  kind;           // 1 = shadowed write, 2 = swallowed request
+	uint64_t stamp;
+	uint32_t data[64];       // Apple's write payload, wire order
+};
+
+struct EepromWindow {
+	Eeprom  *obj;
+	uint64_t route;
+	uint32_t cap;
+	bool     haveRoute, haveCap;
+};
+
+struct IcmEvent {
+	uint32_t len;
+	uint8_t  data[kMaxPacket];
+};
+
+struct State {
+	// configuration (boot-args)
+	uint32_t mode        {1};          // tbxmode: 0 = monitor only, 1 = translate
+	uint32_t writePolicy {WritePassEeprom};
+	uint32_t shadowMode  {ShadowMasked};
+	uint32_t unpinReads  {32};         // tbxunpin: auto-unpin a pinned dword after N reads (0 = never)
+	bool     verbose     {false};
+	bool     rescanOnEvent {true};
+	bool     autoApprove {true};
+	bool     allowAllDevs {true};
+	bool     deferGo2Sx  {true};       // -tbxnodefer: let Apple send GO2SX before the ICM is unloaded
+	uint64_t hideOverride {~0ULL};     // tbxhide=<port mask>: route-0 PCIe adapters to report inactive
+	bool     fixDomainUuid {true};     // -tbxnouuid: keep Apple's random per-boot Domain UUID
+
+	// resolved Apple API / originals
+	AppleFns   fn {};
+	Originals  org {};
+	bool       hooksReady {false};
+
+	// live objects
+	Controller  *ctrl {nullptr};
+	ControlPath *cp {nullptr};
+	ConnManager *cm {nullptr};
+
+	// NHI
+	IOMemoryMap *nhiMap {nullptr};
+	volatile uint8_t *nhi {nullptr};
+	uint16_t     nhiDevice {0};
+	uint32_t     pciDevsBehindUp {0};  // device numbers present behind the Alpine Ridge upstream bridge
+	uint64_t     hidePortMask {0};     // route-0 adapters whose type is reported inactive
+	volatile bool inNhiLateSleep {false};
+	volatile bool go2sxPending {false};
+
+	// ICM
+	IOLock      *icmLock {nullptr};
+	IcmState     icmState {IcmState::Unknown};
+	volatile bool translate {false};    // true while ICM owns the fabric
+	uint32_t     fwMode {0xff};
+	uint32_t     fwStsSeen {0};         // last FW_STS / OUTMAIL_CMD read while the NHI was known awake;
+	uint32_t     outmailSeen {0};       // publishing never touches MMIO itself
+	uint32_t     securityLevel {0xff};
+	uint8_t      romver {0}, ramver {0};
+	uint16_t     icmInfo {0};
+	bool         rtd3 {false};
+
+	// carrier (Apple read command that transports our ICM commands)
+	ConfigCommand *carrier {nullptr};
+	IOBufferMemoryDescriptor *carrierBuf {nullptr};
+	volatile bool carrierArmed {false};
+	volatile bool carrierInFlight {false};
+	volatile bool icmRespReady {false};
+	uint8_t       icmReq[kMaxPacket];
+	uint32_t      icmReqLen {0};
+	uint8_t       icmResp[kMaxPacket];
+	uint32_t      icmRespLen {0};
+
+	// translation state (touched on Apple's control-path work loop)
+	IOSimpleLock *lock {nullptr};
+	Pending      pending[kMaxPending] {};
+	// The one request Apple has on the wire (ControlPath keeps a single outstanding request).
+	ConfigCommand *inflight {nullptr};
+	uint64_t     inflightRoute {0};
+	uint32_t     inflightAddr {0};      // Apple's address dword, with the port it asked for
+	bool         inflightIsRead {false};
+
+	// diagnostics
+	bool         diag {false};              // -tbxdiag: logging-only hooks and per-write log lines (0.1.0-pre.9: off by default)
+	uint64_t     kcSlide {0};               // actual - unslid, for return addresses in the Log
+	volatile int32_t scanNet {0};           // IOThunderboltController scan count as seen by us
+	volatile int32_t clientScanNet {0};
+	EepromWindow eeprom[kMaxEeprom] {};
+
+	// ICM events -> thread
+	IcmEvent      events[kEventSlots] {};
+	uint32_t      evHead {0}, evTail {0};
+	thread_call_t evCall {nullptr};
+	thread_call_t rescanCall {nullptr};
+	thread_call_t publishCall {nullptr};
+	thread_call_t kickCall {nullptr};
+
+	// diagnostics
+	Stats        stats {};
+	TraceEntry   trace[kTraceSize] {};
+	uint32_t     traceNext {0};
+	uint32_t     gen {0};              // bumped on every trace/log entry: publish only when it moved
+};
+
+extern State g;
+
+// kern_tbx.cpp
+void readConfiguration();
+
+// tbx_xlate.cpp
+bool initTranslation();
+bool onTransmit(ControlPath *cp, ConfigCommand *cmd, TxCommand *tx);   // inside checkPacketUnderSizeLimit
+bool onReceive(ControlPath *cp, RxCommand *rx);                        // true = consumed
+void shadowClear(bool keepRoot);
+void pendingClear();
+void traceAdd(uint8_t flags, uint8_t pdf, uint64_t route, uint32_t addr, uint32_t len);
+void eepromNoteRoute(Eeprom *e, uint64_t route);
+void eepromNoteCap(Eeprom *e, uint32_t cap);
+uint8_t *packetBytes(IOMemoryDescriptor *md);
+
+// tbx_icm.cpp
+bool initIcm();
+void noteController(Controller *ctrl);
+void controllerStarting(Controller *ctrl);
+bool ensureIcmReady(const char *why);
+void icmBeforeSleep();
+bool icmSleepPending();
+void icmBeforeShutdown();
+void queueIcmEvent(const uint8_t *wire, uint32_t len);
+void scheduleRescan(uint32_t delayMs);
+void scheduleKick(uint32_t delayMs);
+void schedulePublish();
+
+} // namespace tbx
+
+#endif /* tbx_hpp */

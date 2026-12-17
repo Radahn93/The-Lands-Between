@@ -1,0 +1,20 @@
+name: Feature request / 功能建议
+description: Support for another controller, device or scenario / 支持其它控制器、设备或场景
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What should TBICMBridge do? / 希望 TBICMBridge 做什么？
+    validations:
+      required: true
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware and macOS version / 硬件和 macOS 版本
+      description: Controller NHI PCI ID, devices, docks involved. / 控制器 NHI PCI ID，以及涉及的设备、dock。
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence / 证据
+      description: Logs, ioreg output or reverse-engineering notes that show what is needed. / 能说明需求的日志、ioreg 输出或逆向笔记。

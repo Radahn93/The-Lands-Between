@@ -1,0 +1,12 @@
+# build output and fetched dependencies
+build/
+deps/
+*.o
+*.zip
+
+# local test data (may contain hardware identifiers)
+work/
+tbx-report-*/
+
+.DS_Store
+__pycache__/

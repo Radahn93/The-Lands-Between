@@ -1,0 +1,359 @@
+# How The Lands Between was developed
+
+English | [简体中文](DEVELOPMENT.zh-CN.md)
+
+This document explains the reasoning behind TBICMBridge, the kext at the heart of The Lands Between,
+in the order the problems were solved: how
+the failure was located, how Apple's code was made readable, why the hooks sit where they do, and
+how each test round on real hardware changed the driver. The technical reference is
+[DESIGN.md](DESIGN.md); the list of changes per version is in the [CHANGELOG](../CHANGELOG.md).
+
+Addresses quoted below are unslid addresses from the macOS 15.8.3 (24H241) boot kernel collection.
+They are for orientation only; the driver resolves everything by symbol name.
+
+## Contents
+
+1. [Starting point](#1-starting-point)
+2. [Working method](#2-working-method)
+3. [Locating the failure](#3-locating-the-failure)
+4. [Making Apple's code readable](#4-making-apples-code-readable)
+5. [Reverse engineering the control path](#5-reverse-engineering-the-control-path)
+6. [Protocol reference: the Linux ICM driver](#6-protocol-reference-the-linux-icm-driver)
+7. [Design decisions and trade-offs](#7-design-decisions-and-trade-offs)
+8. [Hypotheses before the first boot](#8-hypotheses-before-the-first-boot)
+9. [Test rounds on hardware](#9-test-rounds-on-hardware)
+10. [Audits before release](#10-audits-before-release)
+11. [How results were verified](#11-how-results-were-verified)
+12. [Lessons learned](#12-lessons-learned)
+13. [Open questions](#13-open-questions)
+14. [Appendix: key addresses](#appendix-key-addresses)
+
+## 1. Starting point
+
+| | |
+|---|---|
+| Machine | Intel NUC8i5BEK (Bean Canyon), SMBIOS `Macmini8,1` |
+| Controller | Alpine Ridge C 2C (JHL6340): NHI `8086:15d9`, bridge `8086:15da`, xHCI `8086:15db`, below root port RP05 |
+| macOS | 15.8.3 (24H241), Darwin 24.6.0 |
+| Apple drivers | IOThunderboltFamily 9.3.3, AppleThunderboltNHI 7.2.81 (both inside BootKernelExtensions.kc) |
+| Boot loader | OpenCore, Lilu 1.7.2; ACPI hot-plug for RP05 (`_E40 → XE40` + SSDT) |
+| Tools | Ghidra (through the REA analysis server), llvm-objdump, small Python scripts, Xcode clang |
+
+**Symptom.** System Information said *"Thunderbolt/USB4: No drivers are loaded"*. PCIe hot-plug and
+sleep on the Thunderbolt port already worked, thanks to the ICM plus ACPI hot-plug.
+
+**Goal.** A translation-only kext, in the spirit of nullmoth's nvidia-macos-driver: hook the
+functions through which Apple's driver sends and receives control packets, and
+
+- pass reads to the real hardware;
+- swallow writes, keep them in a shadow copy and return Apple's own value when it reads back;
+- leave real operations such as building tunnels to the ICM;
+- translate ICM plug events into notifications Apple's driver understands.
+
+**Non-goals.** Do not disable the ICM, do not let Apple's driver take real control of the controller,
+and do not break the hot-plug and sleep behaviour that already worked.
+
+## 2. Working method
+
+Five rules shaped every step:
+
+1. **Evidence before code.** Each change starts from an observation on the machine, not from an
+   assumption about how Apple's driver probably works.
+2. **The binary is the specification.** Packet formats, hook points, object lifetimes and function
+   signatures are read from Apple's code. Linux is used only as the reference for the ICM protocol.
+3. **Smallest possible intervention.** Hook as few functions as possible, at the narrowest point, and
+   keep Apple's own logic running unchanged.
+4. **Fail safe.** Resolve every Apple function by name and check it. If anything is missing or
+   unexpected, stay in pass-through so the machine behaves as if the kext were not installed.
+5. **Diagnostics are part of the product.** The driver publishes counters, a lifecycle log and an
+   optional packet trace in the IORegistry, and `tools/collect.sh` captures a test round in one go.
+   Each round tests one hypothesis.
+
+## 3. Locating the failure
+
+Observed with `kmutil`, `ioreg`, `system_profiler` and the unified log:
+
+1. Both Apple drivers were loaded.
+2. The registry chain `NHI0 → AppleThunderboltHAL → AppleThunderboltNHIType3 → IOThunderboltController`
+   existed, but below the controller there were only `IOThunderboltLocalNode` and
+   `IOThunderboltPort`: **no `IOThunderboltSwitch` at all**.
+3. `AppleThunderboltHAL` reported `Total Tx Packets = 8`, `Total Rx Packets = 0`.
+4. The kernel log stopped after the receive ring was allocated.
+
+So the control ring sent 8 packets and never received one. Reverse engineering (next sections)
+showed these were the first read of the root router header and its retries. Without that read the
+root switch is never created, and without a root switch nothing else appears.
+
+## 4. Making Apple's code readable
+
+Since macOS 11 the kext bundles in `/System/Library/Extensions` no longer contain executables; the
+code lives in `BootKernelExtensions.kc` (an `MH_FILESET` with 211 entries on this machine). To analyse
+IOThunderboltFamily on its own, `tools/kcinfo.py` and `tools/kcextract.py` were written to cut one
+`LC_FILESET_ENTRY` out as a standalone `MH_KEXT_BUNDLE`. Three problems had to be solved:
+
+| Problem | Symptom | Resolution |
+|---|---|---|
+| Pointer format | the expected chained-pointer format 8 was actually **11** | format 11 is `DYLD_CHAINED_PTR_X86_64_KERNEL_CACHE`: same bit fields as 8, stride **1 byte** |
+| `segment_offset` | the `__HIB` segment computed to `0xffff…f00000`, out of range | the value is relative to the Mach header and `__HIB` lies before it, so it wraps; take vmaddr / fileoff by segment index instead |
+| Fixup target base | every extracted vtable pointer was 0x100000 too high | targets are relative to the **lowest segment `__HIB`**, not `__TEXT`; after the fix vtables and decompiler output matched |
+
+Two zero-filled segments (`__KC_LO`, `__KC_HI`) carry 36,546 kernel and family symbols at their real
+addresses, so calls into the kernel show up with names (`_IOLog`, `IOBufferMemoryDescriptor::withCapacity` …).
+The extracted IOThunderboltFamily has 9,251 symbols with full C++ names (23,482 fixups applied), and
+AppleThunderboltNHI 1,914 symbols (4,637 fixups).
+
+## 5. Reverse engineering the control path
+
+### 5.1 How the root switch is created
+
+`IOThunderboltConnectionManager::createRootSwitch()` reads the root router header with a pre-built read
+command (route 0, switch space, offset 0, 5 dwords) through `submitSynchronous()` and passes the IDs to
+`IOThunderboltController::createSwitchForDeviceHeader()`. `IOThunderboltConnectionManager::scan()`
+calls it first. A missing root switch therefore means exactly this one synchronous read failed.
+
+### 5.2 Packet format
+
+From `IOThunderboltConfigReadCommand::prepareForExecution` and the write counterpart:
+
+```
+dword0 = BE(route_hi)   dword1 = BE(route_lo)
+dword2 = BE(offset[12:0] | len[18:13] | port[24:19] | space[26:25] | seq[28:27])
+data[len] ...           CRC = BE(_IOThunderboltCRC32(pkt, n))
+tx->setLength(); tx->setEOF(pdf); tx->setSOF(pdf)     // the PDF travels in the descriptor, not in the frame
+```
+
+Scanning every `setEOF` call gives the PDFs Apple sends: 1 read, 2 write, 3 error, 4 notify-ack, 6/7
+XDomain, 8 CM override, 9 reset, 0xd prepare-to-sleep. A write response must echo length, port,
+space, offset and sequence number (`IOThunderboltConfigWriteCommand::processResponse`).
+
+### 5.3 The transmit choke point
+
+Both `submitRequestQueueWorkToTransmitter` and `submitResponseQueueWorkToTransmitter` call
+`cmd->prepareForExecution(tx)`, then **`checkPacketUnderSizeLimit(cmd, tx)`** through the vtable, and
+only then `txQueue->submit(tx)`. In release builds that function only compares the frame length and
+returns true. Hooking it gives the command object *and* the finished frame, just before the frame
+reaches the hardware. Apple's request queue releases one request at a time.
+
+### 5.4 The receive path
+
+`rxCommandCallback(ctx, status, rx)` first offers a frame to the registered listeners, then to the
+current request's or response's `processResponse()`, and completes or resubmits it. When `status` is
+`kIOReturnAborted` all of that is skipped: the frame is recycled and the transmitter is kicked. That
+gives a clean way to *consume* a frame: call the original with Aborted.
+`completeCommand(cmd, status)` does nothing unless `cmd` is the current request or response, so
+calling it directly is safe; `complete()` of read and write commands only reads error flags that
+`prepareForExecution` cleared.
+
+### 5.5 Plug events
+
+`IOThunderboltControlPath::fakePlugEvent` ends in `ud2` in release builds: **calling it panics**.
+Real PDF 5 plug packets are handled by `IOThunderboltSwitch::listenerCallback`, which ends in
+`IOThunderboltConnectionManager::startRescan()`. Turning an ICM event into a `startRescan()` call has
+the same effect as Apple processing a plug packet, without forging a receive frame.
+
+### 5.6 Other facts that shaped the design
+
+- `createSwitchForDeviceHeader` maps `8086:15da` to `IOThunderboltSwitchType3`: Apple supports this chip.
+- The receive ring is created with SOF/EOF PDF masks `0xffff`, so ICM frames (PDF 10 and 12) reach the
+  callback.
+- AppleThunderboltNHI never touches the ICM mailbox, `FW_STS` or `REG_RESET`: the ICM started by the
+  firmware keeps running under macOS.
+- Every Apple function the driver needs is an external symbol of its kext, so Lilu can resolve it by
+  name.
+
+## 6. Protocol reference: the Linux ICM driver
+
+Constants were checked against Linux `drivers/thunderbolt` (`icm.c`, `nhi_regs.h`, `tb_msgs.h`):
+
+- PDFs: read 1, write 2, error 3, notify-ack 4, event 5, XDomain 6/7, override 8, reset 9,
+  **ICM event 10, ICM command 11, ICM response 12**.
+- NHI registers: `REG_INMAIL_DATA` 0x39900, `REG_INMAIL_CMD` 0x39904, `REG_OUTMAIL_CMD` 0x3990c
+  (opmode in bits 11:8), `REG_FW_STS` 0x39944 (bit 0 ICM enabled, bit 31 NVM authenticated).
+- Mailbox commands: `SAVE_DEVS` 5, `DRV_UNLOADS` 7, `ALLOW_ALL_DEVS` 0x23. ICM commands:
+  `DRIVER_READY` 3, `APPROVE_DEVICE` 4. ICM events: device connected 3, disconnected 4.
+- Linux start-up on Alpine Ridge: check the ICM is running → wait for NVM authentication and read the
+  opmode → `ALLOW_ALL_DEVS` in CM mode → reset both physical ports → `DRIVER_READY` → only then read
+  routers. Suspend: `SAVE_DEVS`, then `DRV_UNLOADS`; resume: `DRIVER_READY` again.
+
+TBICMBridge follows this sequence except for **resetting the physical ports**, which would drop
+devices that were already connected at boot.
+
+## 7. Design decisions and trade-offs
+
+| Question | Chosen | Rejected, and why |
+|---|---|---|
+| Where to hook transmit | `checkPacketUnderSizeLimit` | every `prepareForExecution`: too many classes and misses two-phase commands; the NHI transmit ring: too low, no command object |
+| Where to hook receive | `rxCommandCallback`, consume with Aborted | registering an own listener: needs subclassing Apple classes and cannot guarantee being first |
+| How to swallow a write | rewrite it into a read of the same address, then `completeCommand(cmd, 0)` | forging a write response: requires injecting a receive frame; returning false: re-queues the command instead of dropping it |
+| Shadow semantics | per bit: `mask = hw ^ apple`, read back `(hw & ~mask) \| (apple & mask)` | pinning the whole dword freezes status and self-clearing bits (still available as `tbxshadow=1`) |
+| Self-clearing bits | hand a pinned dword back after 32 reads in a short burst | without it Apple times out polling "command done" bits |
+| Reset, CM override, prepare-to-sleep | rewrite into a 1-dword read of route 0, complete as success | dropping: Apple retries; reading the target route: fails for an unplugged device |
+| Channel for ICM commands | ride on one of Apple's own read commands via `submitSynchronous()` | writing descriptors into ring 0 directly: two masters on one ring |
+| Plug notifications | queue ICM events, call `startRescan()` 250 ms later from a thread | `fakePlugEvent` panics; synthesising PDF 5 needs a route lookup and triggers Apple's notify-ack |
+| Device approval | approve automatically only in SL1 and only if not yet approved | without it, devices plugged in SL1 would wait for approval after `DRIVER_READY` |
+| Port reset at start-up | **not done** | would disconnect devices attached at boot |
+| EEPROM writes | let the bit-bang window (route + capability, 8 dwords, switch space) through | shadowing them hides device DROMs, so System Information shows no device names; Linux reads DROMs the same way |
+| Sleep | unload the ICM after Apple's controller `lateSleep`, redo the handshake before `earlyWakeScan` / `wakeScan`, clear the shadow | keeps the ICM in the "no driver" state during sleep, which is the state that already worked |
+| Titan Ridge | refused (Alpine Ridge allow-list) | different `DRIVER_READY` response layout |
+| Late hook installation | if no scan has passed through after 10 s, handshake and rescan ourselves (up to 3 times) | otherwise a Lilu hook installed after Apple's first scan would leave the root switch missing for good |
+| Structure offsets | none in the translation path; only exported functions | survives layout changes; a missing symbol disables the plugin |
+
+## 8. Hypotheses before the first boot
+
+| # | Hypothesis | Evidence that would confirm it | If wrong |
+|---|---|---|---|
+| H1 | The ICM ignores host reads until `DRIVER_READY`; this explains Rx = 0 | `ICM State = ready`, ICM responses and read responses counted | the receive ring itself is broken: a different problem |
+| H2 | The ICM runs in CM mode (opmode 3) with `ICM_EN` set | `FW Mode`, `FW_STS` in the IORegistry | the controller is not ICM-managed and the plugin is unnecessary |
+| H3 | Real reads plus shadowed writes are enough for Apple to enumerate the root router and its ports | `IOThunderboltSwitchType3` with port children; no endless polling in the trace | add per-register exceptions or tune auto-unpin |
+| H4 | Hot-plug and sleep keep working after `DRIVER_READY` | repeated plug / sleep cycles with and without a device | bisect with `-tbxnoallowall`, `-tbxnoapprove` |
+| H5 | Apple's PCIe adapter drivers do not fight ACPI hot-plug | no panic, PCI devices appear and disappear normally | block those kexts in OpenCore |
+| H6 | Lilu installs the hooks before Apple's first scan | log order `hooks installed` → `IOThunderboltController` → `[scan] ICM ready` | rely on the kick fallback |
+
+## 9. Test rounds on hardware
+
+Every round was booted, exercised (cold boot, hot-plug, unplug, sleep / wake, reboot with a device)
+and captured with `tools/collect.sh`.
+
+| Round | Build | What was observed | Root cause | Change |
+|---|---|---|---|---|
+| 1 | pre.2 | the kernel refused to load the kext | `OSBundleCompatibleVersion` 1.0.0 > `CFBundleVersion` | version taken from the build; `build.sh` now enforces the rule |
+| 2 | pre.2 | handshake OK, `IOThunderboltSwitchType3` created, HAL Tx 14 / Rx 14 instead of 8 / 0. **H1 confirmed** | – (published counters were a stale snapshot) | pre.3: periodic publishing, lifecycle `Log` |
+| 3 | pre.3 | Apple's writes to the root router failed after 4 retries each; no ports enumerated | a response carries the **responder's upstream port** (5), not the requested port (0); Linux skips that field too | pre.4: address matching ignores the port; responses matched to the single in-flight request |
+| 4 | pre.4 | System Information shows the bus, Intel, UID, firmware 33.0 and the port; HAL 3332 / 3332, no error responses. **H3 confirmed** | EEPROM window did not check the config space (not triggered) | pre.5: window limited to switch space; per-write log |
+| 5 | pre.5 | hot-plug and unplug work, the NVMe disk appears (**H4, H5 confirmed for plug**); but with the device attached Apple's `Generation` stays −1 and System Information loses the bus details; sleep entry takes 11 s | unknown | pre.6: logging-only hooks on scan counters and Apple's sleep sequence |
+| 6 | pre.6 | root causes found (see below) | ① Apple waits for a PCI bridge that does not exist; ② GO2SX is signalled before the ICM is unloaded | pre.7 |
+| 7 | pre.7 | `Generation` never −1 again, the device is listed; `lateSleep` 11.1 s → 0.16 s | – | – |
+| 8 | pre.7 | rebooting with the device attached: no root switch; Domain UUID differs every boot | ICM still enumerating at power-on; Apple generates a random UUID when firmware provides none | pre.8: root switch retries; derived Domain UUID |
+| 9 | pre.8 | reboot with the device: root switch after 2 retries, device listed; unplug normal | – | – |
+| 10 | 0.1.0 | boot, reboot, hot-plug, reboot with the device (2 retries, as before), sleep / wake with the device; Domain UUID identical across boots | – | release |
+
+### 9.1 What the shadow actually caught (round 5)
+
+With per-write logging, all 13 writes Apple makes to the root router at boot were visible. Most wrote
+the value already in the hardware (mask 0). The others set a plug-events-delay bit, a vendor
+capability enable bit and link-controller bits, and one sequence wrote a 4-character command word,
+a parameter and a doorbell into the router's IECS mailbox. Apple then polled the command word waiting
+for the firmware to clear it; after 32 reads of its own value the auto-unpin handed the register back
+to the hardware, Apple read 0 and treated the command as done. The command never reached the
+hardware, exactly as intended.
+
+### 9.2 `Generation` stuck at −1 (rounds 5–7)
+
+- System Information's Thunderbolt reporter retries for 15 s while the controller's `Generation` is −1
+  and then omits the switches. `Generation` is −1 while any scan counter is held.
+- The logging hooks showed the controller scan count returning to 0 normally, but a *client* scan count
+  taken by `AppleThunderboltPCIUpAdapter` on the device was released only on unplug.
+- In the extracted PCIe adapter drivers: the up-adapter's path routing waits until every PCIe down
+  adapter upstream is *activated*; a down adapter activates only after it has found its own PCI bridge.
+- Host adapter 6 maps to PCI device 1 and was active. Host adapter 7 maps to PCI device 4, but behind
+  the upstream bridge of this single-port JHL6340 only devices 0, 1 and 2 exist. Adapter 7 could never
+  activate, so the up-adapter waited forever.
+- Fix: when Apple reads the type of a host down adapter whose bridge is missing, report it as unused.
+  The device's up-adapter then finds the tunnel the ICM already built, enables its adapter and releases
+  the scan count in about 0.34 s.
+
+### 9.3 Sleep entry took 11 s (rounds 5–7)
+
+- `AppleThunderboltNHIType3::lateSleep` starts with `signalGo2Sx()`, a write of `(2 << 1) | 1` to the
+  PCIE2TBT mailbox, and only then lets the bus driver and TBICMBridge do their sleep traffic.
+- From the moment GO2SX is signalled the ICM stops answering: 116 requests × 4 retries, then
+  `SAVE_DEVS` / `DRV_UNLOADS` time out. The system log showed `lateSleep took 11117 ms`.
+- Linux does the opposite: unload the ICM first, signal GO2SX last.
+- Fix: hold Apple's `signalGo2Sx()` while the ICM is loaded, unload the ICM, then send GO2SX right before
+  Apple's `waitForOk2Go2Sx()` (or when `lateSleep` returns). Result: no unanswered request,
+  `SAVE_DEVS 0x0 DRV_UNLOADS 0x0`, OK to GO2SX in a few milliseconds, `lateSleep` 159 ms.
+
+### 9.4 Reboot with a device attached (rounds 8–9)
+
+- `DRIVER_READY` succeeded at 1.71 s, Apple's eight reads of the root router went unanswered until
+  2.42 s, and the ICM reported the boot-attached device at 2.49 s: it was busy for 75 ms longer than
+  Apple waited. Later rescans never retry the root switch.
+- `createRootSwitch()` creates the NHI port only on its first call, keeps it on failure and clears the
+  port's busy state. A retry must therefore set the port busy again, call the original and clear busy
+  only if it fails again, exactly mirroring Apple's first call.
+- Fix: up to 5 retries about 0.8 s apart (about the 5 s Linux waits), only while the ICM is alive.
+- Domain UUID: `IOThunderboltLocalNode` inherits `ThunderboltUUID` from the registry or generates a random
+  one. TBICMBridge now sets a machine-derived value on the NHI when none exists.
+
+## 10. Audits before release
+
+**Audit 1 (pre.9)**: every source file re-read line by line. No crash or hardware write leak was found;
+seven issues were fixed (late ICM response racing a timed-out carrier, retries while the ICM is dead,
+stale shadow timestamps, needless timers, silent failure paths). Diagnostics were switched off by
+default so a normal user gets only counters and the lifecycle log.
+
+**Audit 2 (0.1.0)**: every hook checked against Apple's binary in a decompiler.
+
+- Return types of all wrappers match Apple's functions (for example `NHIType3::lateSleep` is `void`,
+  `checkPacketUnderSizeLimit` returns a bool, `signalGo2Sx` returns 0). One wrapper
+  (`IOThunderboltEEPROM::setCapabilityOffset`) returned a value where Apple's returns `void`; harmless,
+  but corrected.
+- `IOThunderboltPort::setBusyState` exists only in the base class, so calling it by symbol is correct.
+- Root switch retries read two fields of the connection manager by offset; replaced by Apple's
+  exported `getNHIPort()` / `getRootSwitch()` plus a class check, so a layout change on another macOS
+  version cannot hand a garbage pointer to Apple.
+- Privacy: the Domain UUID had been an XOR of the system-id with a constant visible in the source,
+  hence reversible. It is now a SHA-1 name-based UUID (version 5 layout), implemented inside the kext so
+  no new kernel symbols are needed and checked against 16 reference vectors. Kernel pointers were
+  removed from the IORegistry log, which every user can read.
+- Concurrency: one probe path took no lock; it now uses the handshake lock.
+- Escape hatch: the plugin no longer starts in Safe Mode.
+
+## 11. How results were verified
+
+- **Counters must agree.** TBICMBridge's TX / RX counts were compared with the HAL's own statistics
+  in every round (for example 3332 / 3332).
+- **Apple's own state.** `IOThunderboltSwitch` objects in the registry, `Generation`, System
+  Information output, `lateSleep took … ms` in the system log.
+- **Symbols.** Every build lists its undefined symbols; each was matched against the exports of the
+  kernel, Lilu and IOPCIFamily. 0.1.0 uses exactly the same 338 external symbols as the
+  hardware-tested pre.8.
+- **Reproducible builds.** Two builds of the same source differ only in the linker-generated
+  `LC_UUID`.
+- **Version rules.** `build.sh` fails if `OSBundleCompatibleVersion` exceeds `CFBundleVersion`, the
+  mistake that kept the first test build from loading.
+
+## 12. Lessons learned
+
+- A Thunderbolt response's port field names the responder's port; never match it against the request.
+- Each swallowed write must be completed exactly once, whatever arrives late.
+- Apple's stack assumes Mac hardware: one PCI bridge per PCIe down adapter, the OS as connection
+  manager, GO2SX as the first step of sleep. Each assumption had to be found in the binary and
+  satisfied at the narrowest point.
+- Release-build code paths differ from debug ones: `fakePlugEvent` panics.
+- Review the packaging (Info.plist) as carefully as the code.
+- Prefer exported accessors over field offsets, even when the offsets are verified for one version.
+- Anything derived from hardware identifiers and shown to the user must not be reversible.
+
+## 13. Open questions
+
+- Titan Ridge and other controllers: different `DRIVER_READY` layout.
+- Security levels SL2 / SL3 (key-based approval) are not implemented.
+- Docks and daisy chains: the "hidden adapter" fix currently looks only at the host router.
+- XDomain (Thunderbolt networking, Mac-to-Mac) is not translated.
+- Commands that Apple sends through a router's IECS mailbox are shadowed, not delivered; no side effect
+  has been observed, but USB-C power-delivery behaviour is where to look if one appears.
+- When Apple sets a single enable bit in a register full of read-only status bits, those bits stay
+  pinned until auto-unpin (about 0.3 s per device plug); a per-register read-only mask would avoid it.
+
+## Appendix: key addresses
+
+Unslid addresses in macOS 15.8.3 (24H241), for orientation only.
+
+| Symbol | Address |
+|---|---|
+| IOThunderboltControlPath::checkPacketUnderSizeLimit | 0xffffff8002a4c0f2 |
+| IOThunderboltControlPath::rxCommandCallback | 0xffffff8002a4a000 |
+| IOThunderboltControlPath::completeCommand | 0xffffff8002a4a3b6 |
+| IOThunderboltControlPath::submitRequestQueueWorkToTransmitter | 0xffffff8002a496e2 |
+| IOThunderboltControlPath::submitResponseQueueWorkToTransmitter | 0xffffff8002a4997c |
+| IOThunderboltControlPath::fakePlugEvent (panics in release) | 0xffffff8002a4bcdc |
+| IOThunderboltConnectionManager::scan / rescan / wakeScan / earlyWakeScan | 0x…a456fe / a45d96 / a453ba / a44d4c |
+| IOThunderboltConnectionManager::createRootSwitch | 0xffffff8002a468ce |
+| IOThunderboltConnectionManager::startRescan | 0xffffff8002a45a96 |
+| IOThunderboltController::poweredStart / lateSleep / systemWillShutdown | 0x…a294e6 / a2ca5c / a2e3c8 |
+| IOThunderboltController::createSwitchForDeviceHeader | 0xffffff8002a2f990 |
+| IOThunderboltConfigReadCommand::prepareForExecution | 0xffffff8002a4cb78 |
+| IOThunderboltConfigWriteCommand::prepareForExecution / processResponse | 0x…a5082c / a50b40 |
+| IOThunderboltSwitch::listenerCallback / processPlugEvent | 0x…a77c4e / a78332 |
+| IOThunderboltEEPROM::setRouteString / setCapabilityOffset | 0x…af796c / af781e |

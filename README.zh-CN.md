@@ -1,0 +1,228 @@
+# The Lands Between（交界地）
+
+[English](README.md) | 简体中文
+
+[![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)](LICENSE)
+![macOS 14–15, x86_64](https://img.shields.io/badge/macOS-14%E2%80%9315%20x86__64-lightgrey.svg)
+![Lilu plugin](https://img.shields.io/badge/Lilu-plugin-orange.svg)
+![Status: experimental](https://img.shields.io/badge/status-experimental-yellow.svg)
+
+**The Lands Between（交界地）** 是 **TBICMBridge** 的家。TBICMBridge 是一个 Lilu 插件：让 macOS 自带的雷电驱动跑在
+Intel Alpine Ridge 控制器上，同时控制器的固件连接管理器（ICM）继续掌控硬件。
+
+> [!WARNING]
+> 实验性的内核扩展，只在一台机器上开发和测试过。它在运行时挂钩苹果的内核代码。试用前请先把能用的 EFI 备份到 U 盘。
+
+## 目录
+
+- [名字的由来](#名字的由来)
+- [问题所在](#问题所在)
+- [解决思路](#解决思路)
+- [研发思路](#研发思路)
+- [当前状态](#当前状态)
+- [要求与限制](#要求与限制)
+- [安装](#安装)
+- [启动参数](#启动参数)
+- [诊断](#诊断)
+- [从源码编译](#从源码编译)
+- [目录结构](#目录结构)
+- [参与贡献](#参与贡献)
+- [致谢](#致谢)
+- [许可](#许可)
+
+## 名字的由来
+
+在《艾尔登法环》（Elden Ring）里，交界地是整个故事展开的主舞台。这个名字正好说明了本项目做的事：它站在两位统治者的交界处。
+一边是苹果的 IOThunderboltFamily，它认为自己是连接管理器；另一边是 Intel 的 ICM 固件，真正掌控着硬件。谁也不推翻谁，
+TBICMBridge 站在两者之间的交界地上做转译，让双方都继续相信自己说了算。
+
+项目名叫 The Lands Between（交界地）。里面的 kext 保留技术名称 **TBICMBridge**（Thunderbolt ICM Bridge，雷电 ICM 桥），
+这样启动参数（`-tbx…`）、IORegistry 键名和 OpenCore 里的条目都保持简短、稳定。
+
+## 问题所在
+
+真 Mac 的雷电控制器不启用固件连接管理，macOS 自己就是连接管理器。多数 PC（Intel NUC、很多台式机主板）上，
+Alpine Ridge 开机后由 Intel 的 ICM 固件掌控。macOS 发出第一个控制包后一直收不到回音，系统信息就显示
+"雷雳/USB4：未载入驱动程序"。PCIe 设备照样能用，因为隧道是 ICM 建的，但 macOS 看不到总线、端口和设备。
+
+## 解决思路
+
+两边都不替换。ICM 继续做真正的工作（建隧道、管理链路），苹果的 IOThunderboltFamily 继续以为自己是连接管理器。
+TBICMBridge 夹在两者之间的控制通道上，**只做转译**：
+
+| 苹果的 IOThunderboltFamily | TBICMBridge 的处理 |
+|---|---|
+| 读路由器、适配器配置空间 | 原样交给硬件 |
+| 写配置空间（路径、跳表、适配器使能、TMU、链路控制器……） | 不让写到达硬件，把苹果改动的位记进影子，苹果读回时看到自己写的值 |
+| 发 Reset、CM override、Prepare-to-sleep | 自己按成功完成 |
+| 等插拔事件 | 把 ICM 的设备接入、断开事件转成苹果的 rescan |
+| 不认识 ICM | 替它完成握手（`DRIVER_READY`），睡眠和关机前卸载 ICM |
+
+```mermaid
+flowchart LR
+    A["苹果 IOThunderboltFamily<br/>（软件连接管理器）"] -->|控制包| TX["TBICMBridge<br/>发送钩子"]
+    TX -->|"读、改成读的写、<br/>ICM 命令"| NHI["NHI ring 0"]
+    NHI --> ICM["Intel ICM 固件<br/>（真正的连接管理器）"]
+    ICM --> NHI
+    NHI -->|"回包、ICM 事件"| RX["TBICMBridge<br/>接收钩子"]
+    RX -->|"叠加影子的读数据、<br/>已完成的写、rescan"| A
+```
+
+隧道仍由 ICM 负责，PCIe 热插拔仍走你现有的 ACPI 热插拔配置。
+
+## 研发思路
+
+整个项目按"证据优先"的方式推进：先找准苹果驱动停在哪一步，看苹果的二进制而不是靠猜，改动尽量少，每次只让硬件验证一个假设。
+完整过程和每一轮测试见 [docs/DEVELOPMENT.zh-CN.md](docs/DEVELOPMENT.zh-CN.md)。
+
+1. **先找准停在哪里。** 苹果的驱动都加载了，控制器对象也在，但从来没有建出路由器对象；NHI 统计是发出 8 个包、收到 0 个。
+   这 8 个包是苹果第一次读根路由器头部和它的重试。Linux 的 ICM 驱动说明了原因：ICM 要先收到 `DRIVER_READY`
+   才会回应主机，而苹果的驱动从来不发这条命令。
+2. **看苹果的代码，不靠猜。** 从 macOS 11 起，这些驱动只存在于启动内核集合（KC）里。
+   [`tools/kcextract.py`](tools/kcextract.py) 把单个 kext 从 KC 里抽出来，还原链式 fixup 并挂上内核符号，
+   反汇编工具里就能看到带 9,251 个 C++ 符号的 IOThunderboltFamily。本项目用到的每个挂钩点、包字段和函数签名都出自这份代码。
+3. **挂在最窄的地方。** 苹果所有的控制流量都经过 `IOThunderboltControlPath::checkPacketUnderSizeLimit`（帧组好之后、入队之前）
+   和 `IOThunderboltControlPath::rxCommandCallback`。两个钩子就能看到每一个包，苹果驱动的其余部分原样运行。
+4. **改动最少，出错就退回。** 读保持真实。写改成同地址的读，再加按位的影子。ICM 命令借苹果自己的命令对象发送，
+   和苹果的流量一起排队，而不是去抢收发环。不用结构体偏移，所有苹果函数按符号名解析；缺任何一样，插件就保持透传，
+   macOS 的行为和没装它时一样。
+5. **每轮测试只验证一个假设，证据由驱动自己提供。** 计数、生命周期日志和可选的包轨迹都发布在 IORegistry 里，
+   [`tools/collect.sh`](tools/collect.sh) 一次收集一轮。每一轮确认或否定一个假设，并带来一处修复，例如：
+   写回包里的端口是应答方的端口，不是请求的端口；苹果在等一个单口控制器上根本不存在的 PCI 桥；
+   苹果在 ICM 卸载之前就发了 GO2SX；开机时 ICM 还在忙着处理已经接好的设备。
+6. **发布前对照二进制审计。** 两轮独立审计：逐个核对包装函数的签名与苹果代码一致，把固定偏移换成苹果的访问函数，
+   去掉所有用户可读输出里的内核指针，并让推导出的 Domain UUID 无法反推。
+
+技术参考（挂钩表、转译规则、睡眠时序、开机注入链）见 [docs/DESIGN.zh-CN.md](docs/DESIGN.zh-CN.md)。
+
+## 当前状态
+
+| | |
+|---|---|
+| 机器 | Intel NUC8i5BEK（Bean Canyon），SMBIOS `Macmini8,1` |
+| 控制器 | Alpine Ridge C 2C / JHL6340（NHI `8086:15d9`） |
+| 系统 | macOS 15.8.3（24H241），IOThunderboltFamily 9.3.3，AppleThunderboltNHI 7.2.81 |
+| 引导 | OpenCore + Lilu 1.7.2（[示例配置](examples/README.md#简体中文)） |
+| 设备 | 三星 Portable SSD X5（雷电 3） |
+
+0.1.0 在这台机器上验证过：
+
+- 系统信息显示雷电总线（厂商、设备名、UID、固件版本、端口）和接入的设备。
+- 热插拔（包括睡眠醒来后再插拔），每次变化后苹果的 `Generation` 都能归位。
+- 接着设备和不接设备的睡眠、唤醒，`lateSleep` 约 0.2 s。
+- 接着设备重启（ICM 还在枚举时自动重试建根交换机）。
+- Domain UUID 由本机推导，多次重启保持一致。
+
+### 截图
+
+不装 TBICMBridge 时，这一页显示"雷雳/USB4：未载入驱动程序"。装上 0.1.0、接着三星 Portable SSD X5 时：
+
+![系统信息：雷电总线和接入的三星 Portable SSD X5](docs/images/system-information-device.png)
+
+不接设备时：
+
+![系统信息：雷电总线，没有接入设备](docs/images/system-information-no-device.png)
+
+截图里的 UID、Domain UUID 和电脑名称已遮挡。
+
+## 要求与限制
+
+- 只支持 Alpine Ridge NHI：`8086:1575`、`1577`、`15bf`、`15d2`、`15d9`。Titan Ridge 的 `DRIVER_READY` 格式不同，
+  会被拒绝（插件保持透传）。
+- macOS 14 Sonoma – 15 Sequoia（Darwin 23–24），只测过 15.8.3。其它版本上 Lilu 不会启动插件，除非加 `-tbxbeta`。
+- ICM 安全级别 0 或 1（SL1 下自动批准设备）。SL2（secure connect）、SL3 没有实现。
+- 机器上的 PCIe 热插拔要先能通过 ACPI 正常工作，TBICMBridge 不替代它。
+- 没测过：dock、hub、菊花链、接在 Alpine Ridge 主机上的雷电 4 hub、DisplayPort 隧道。串在 dock 后面的设备可能需要把
+  "隐藏适配器"的处理扩展到每一级，欢迎提供日志。
+- 不支持：雷电网络、Mac 对 Mac（XDomain）、目标磁盘模式。
+
+## 安装
+
+1. 把能用的 EFI 备份到 U 盘。
+2. 从 Releases 页面下载 `TBICMBridge-<版本>-RELEASE.zip`（或者[自己编译](#从源码编译)），把 `TBICMBridge.kext` 放进
+   `EFI/OC/Kexts/`。
+3. `config.plist` → `Kernel` → `Add` 里，**紧跟在 Lilu 之后**加一项
+   （[`examples/Kernel-Add-snippet.plist`](examples/Kernel-Add-snippet.plist)）：
+   `BundlePath = TBICMBridge.kext`，`ExecutablePath = Contents/MacOS/TBICMBridge`，`PlistPath = Contents/Info.plist`，
+   `MinKernel = 23.0.0`，`MaxKernel = 24.99.99`，`Enabled = true`。
+4. 重启，打开系统信息 → 雷雳/USB4。
+
+不删 kext 也能关掉它：boot-args 加 `-tbxoff`，或者开机按住 Shift 进安全模式（安全模式下插件不启动）。
+要卸载，删掉 `Kernel → Add` 里那一项和 kext 即可。
+
+## 启动参数
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `-tbxoff` | — | 完全不启动（Lilu 机制） |
+| `-tbxdiag` | 关 | 诊断：纯日志钩子、逐个写的日志、IORegistry 里的包轨迹 |
+| `-tbxdbg` | 关 | 每个控制包都打到内核日志（量很大） |
+| `tbxmode=0` | 1 | 0：只计数和记录，不改任何东西，也不握手 |
+| `tbxwr=` | 1 | 0：所有写都进影子；1：放行 EEPROM 位操作寄存器（设备名要靠它）；2：所有写都放行（**仅诊断用**） |
+| `tbxshadow=` | 0 | 0：只钉住苹果改过的位；1：整个 dword 钉住 |
+| `tbxunpin=` | 32 | 被钉住的 dword 在短时间内被连续读 N 次后交还硬件（0 = 永不） |
+| `tbxhide=` | 自动 | 要报告为"未启用"的主机 PCIe 下行适配器位掩码（`0x80` = 适配器 7） |
+| `-tbxnorescan` | — | 收到 ICM 事件不 rescan |
+| `-tbxnoapprove` | — | SL1 下不自动批准设备 |
+| `-tbxnoallowall` | — | 不发 mailbox `ALLOW_ALL_DEVS` |
+| `-tbxnodefer` | — | 保持苹果原来的睡眠顺序（先 GO2SX 后卸载 ICM） |
+| `-tbxnouuid` | — | 不推导固定的 Domain UUID |
+
+## 诊断
+
+插件的所有状态都发布在控制器上：
+
+```bash
+ioreg -l -r -c IOThunderboltController | grep -A60 '"TBICMBridge"'
+```
+
+`ICM State` 应为 `ready`。`Log` 里是最近 256 行生命周期日志（握手、ICM 事件、睡眠、根交换机重试）。完整报告用
+`tools/collect.sh`；加了 `-tbxdiag` 时还会解码控制包轨迹。报告里有硬件标识，公开发出前请先看一遍。
+
+## 从源码编译
+
+需要 Xcode 或 Command Line Tools，以及 git。
+
+```bash
+./build.sh            # 第一次会把 acidanthera/MacKernelSDK 和 Lilu 1.7.2 克隆到 ./deps
+./build.sh debug      # 同上，打开 Lilu 的 DBGLOG
+```
+
+产物在 `build/TBICMBridge.kext`。`DEPS_DIR=`、`BUILD_DIR=` 可以指定依赖和输出目录。脚本会检查 Info.plist 的版本号规则，
+并列出所有外部符号。每次 push 由 GitHub Actions 自动编译；推送 `v*` 标签时自动把 zip 附到 Release 上
+（[`.github/workflows/build.yml`](.github/workflows/build.yml)）。
+
+## 目录结构
+
+```
+TBICMBridge/          kext 源码
+  kern_tbx.cpp          Lilu 入口、符号解析、挂钩、启动参数
+  tbx_xlate.cpp         发送/接收转译、影子表、包轨迹
+  tbx_icm.cpp           NHI MMIO、ICM mailbox 和命令、事件、睡眠、IORegistry 状态
+  tbx.hpp, tbx_protocol.hpp   状态定义和雷电 / ICM 协议定义
+  Info.plist
+build.sh              命令行编译（不需要 Xcode 工程）
+tools/                collect.sh（收集报告）、tbxtrace.py（轨迹解码）、kcextract.py / kcinfo.py（内核集合工具）
+docs/                 DEVELOPMENT（研发过程）、DESIGN（技术参考），中英两版
+examples/             OpenCore 配置片段和测试机的 config.plist（已去掉机器标识）
+```
+
+## 参与贡献
+
+欢迎提交问题报告、其它 Alpine Ridge 机器的日志和 Pull Request，中文或英文都可以。请先阅读
+[CONTRIBUTING.md](CONTRIBUTING.md#简体中文)。安全问题请按 [SECURITY.md](SECURITY.md#简体中文) 私下报告，不要发公开 issue。
+本项目遵守[行为准则](CODE_OF_CONDUCT.md#简体中文)。
+
+## 致谢
+
+- acidanthera 的 [Lilu](https://github.com/acidanthera/Lilu) 和 [MacKernelSDK](https://github.com/acidanthera/MacKernelSDK)。
+- Linux `drivers/thunderbolt` 的 ICM 驱动，作为协议参考（没有复制代码）。
+- "只做转译"的思路受 nullmoth 的 nvidia-macos-driver 启发。
+
+## 许可
+
+BSD 3-Clause，见 [LICENSE](LICENSE)。
+
+与 Apple、Intel 无关，也未获其认可。Apple、macOS、Thunderbolt 是其各自所有者的商标。风险自负。
+
+项目名致敬《艾尔登法环》。本项目与 FromSoftware、Bandai Namco 无关，也未获其认可；Elden Ring 是其各自所有者的商标。

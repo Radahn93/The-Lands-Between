@@ -1,0 +1,176 @@
+# The Lands Between（交界地）— TBICMBridge 设计文档
+
+[English](DESIGN.md) | 简体中文
+
+0.1.0 版的技术参考：挂了哪些函数，每类包怎样转译，开机、热插拔、睡眠和关机按什么顺序进行。为什么最后是这个样子，见
+[DEVELOPMENT.zh-CN.md](DEVELOPMENT.zh-CN.md)。
+
+## 1. 架构
+
+```
+苹果 IOThunderboltFamily（软件 CM）                         Intel ICM（固件 CM，真正控制）
+        │ prepareForExecution(tx)                                  ▲
+        ▼                                                          │
+checkPacketUnderSizeLimit ──► TBICMBridge TX ──► NHI ring 0 ───────┘
+        ▲                       │ 读             原样放行
+        │                       │ 写             改写成同地址的读，记下 pending
+        │                       │ Reset / Override / PrepSleep   改写成 route 0 的 1-dword 读
+        │                       │ ICM 载体       改写成 ICM_CMD（PDF 11）
+rxCommandCallback ◄── TBICMBridge RX ◄── NHI ring 0 ◄─────────────┘
+                                │ 命中 pending 的读回包：算影子掩码 → completeCommand(write, 0) → 吞掉
+                                │ 其他读回包：叠加影子，重算 CRC → 交给苹果
+                                │ ICM_RESP（12）：完成载体
+                                │ ICM_EVENT（10）：进队列 → 工作线程 → startRescan()
+```
+
+苹果的请求队列一次只放出一个请求。TBICMBridge 跟踪这唯一的在途请求，每个回包都和它比对。
+
+## 2. 挂钩
+
+Lilu 报告 kext 加载后，所有函数按符号名解析。核心钩子有一个装不上，插件就保持不启用。
+
+| kext | 函数 | 类别 | 作用 |
+|---|---|---|---|
+| IOThunderboltFamily | `IOThunderboltControlPath::checkPacketUnderSizeLimit` | 核心 | 发送咽喉：改写帧 |
+| IOThunderboltFamily | `IOThunderboltControlPath::rxCommandCallback` | 核心 | 接收咽喉：叠加影子、完成命令、吞包 |
+| IOThunderboltFamily | `IOThunderboltConnectionManager::scan / rescan / wakeScan / earlyWakeScan` | 核心 | 确保苹果扫描前已完成 ICM 握手 |
+| IOThunderboltFamily | `IOThunderboltController::poweredStart` | 核心 | 映射 NHI，探测 ICM |
+| IOThunderboltFamily | `IOThunderboltController::lateSleep` | 核心 | 苹果控制器的睡眠流量结束后卸载 ICM |
+| IOThunderboltFamily | `IOThunderboltController::systemWillShutdown` | 可选 | 关机、重启前发 `DRV_UNLOADS` |
+| IOThunderboltFamily | `IOThunderboltEEPROM::setRouteString / setCapabilityOffset` | 可选 | 记录 DROM 位操作窗口 |
+| IOThunderboltFamily | `IOThunderboltConnectionManager::createRootSwitch` | 可选 | ICM 还在枚举时重试 |
+| IOThunderboltFamily | `IOThunderboltController::start` | 可选 | 提供固定的 Domain UUID |
+| AppleThunderboltNHI | `AppleThunderboltNHIType3::lateSleep / signalGo2Sx / waitForOk2Go2Sx` | 全装或全不装 | ICM 卸载前压住 GO2SX |
+| 两者 | 扫描计数、`Controller::sleep`、NHI / HAL 睡眠各步 | 仅 `-tbxdiag` | 只记录，不改行为 |
+
+只调用、不挂钩的苹果函数包括 `IOThunderboltControlPath::completeCommand`、收发命令的访问函数、`IOThunderboltConfigReadCommand`
+的构造和 `submitSynchronous()`、`IOThunderboltConnectionManager::startRescan()`、`getNHIPort()`、`getRootSwitch()` 和
+`IOThunderboltPort::setBusyState()`。
+
+## 3. 转译规则
+
+### 读
+原样发给硬件。回包回来时，范围内被影子化的 dword 会被覆盖，并重算 CRC。switch 空间的影子一律以 port 0 为键；
+port 和 hop 空间的回包只有与在途请求对得上才覆盖（否则计入 `Reads Unattributed`）。
+
+### 写
+改写成同 route、同空间、同端口、同偏移、同长度的读（最多 60 dword）。读回包命中 pending 的写时：
+
+- `hw` 是硬件当前值，`apple` 是苹果想写的值；
+- 影子掩码 `mask = hw ^ apple`，也就是苹果真正改的那些位；
+- 之后读到这个 dword 时返回 `(hw & ~mask) | (apple & mask)`：苹果改过的位显示它写的值，其余位跟随硬件；
+- 用 `completeCommand(write, 0)` 完成写命令，效果和收到匹配的写回包完全一样，回包被吞掉。
+
+`tbxshadow=1` 改为整个 dword 钉住。pending 2 s 后过期，苹果放弃的写不会误吞之后同地址的读回包。
+
+### 自动解钉
+苹果连续 32 次（`tbxunpin`）读到同一个被钉住的值、且相邻两次读间隔不到 2 s，说明它在轮询一个会自清零的命令位或状态位，
+这个 dword 交还硬件。
+
+### 例外
+- **EEPROM 窗口。** `IOThunderboltEEPROM` 在路由器能力偏移处位操作 8 个 dword 来读设备 DROM。这些 switch 空间的写默认放行
+  （`tbxwr=1`），与 Linux 在 ICM 模式下一样；否则系统信息里没有设备名。
+- **隐藏主机适配器。** 启动时列出控制器上行桥后面的 PCI 设备。热插拔桥不存在的主机 PCIe 下行适配器（单口 JHL6340 上的适配器 7），
+  在苹果读适配器类型时报告为未使用，苹果的 PCIe 上行适配器就不会等它。可用 `tbxhide=` 手动指定。
+
+### 没有硬件效果的命令
+Reset、CM override、prepare-to-sleep 改写成 route 0 的 1-dword 读，读回后按成功完成。
+
+### 错误包
+只有响应型错误才会清掉在途请求的 pending。异步通知（错误码 0x0c–0x0e 和 ≥ 0x20，即苹果交换机 listener 当作事件处理的那些）照常传递。
+
+### 影子表
+4096 项，开放寻址，由自旋锁保护。锁里不分配内存、不睡眠；删除留下墓碑，墓碑超过四分之一时，用预先分配的备用表原地重建。
+
+## 4. ICM 通道与握手
+
+ICM 命令不单独开环。一次性分配一个苹果的 `IOThunderboltConfigReadCommand` 作载体，用 `submitSynchronous()` 发出。发送钩子把帧换成
+`ICM_CMD`（PDF 11）；`ICM_RESP`（PDF 12）回来时接收钩子完成载体，并用原子操作认领，超时之后迟到的回包只计为 stray，不会重复完成。
+
+握手（照 Linux `icm_ar_*`，在苹果第一次扫描前和每次唤醒后执行）：
+
+1. `FW_STS.ICM_EN` 必须置位；
+2. 等 `NVM_AUTH_DONE`；
+3. opmode 必须是 CM 模式（3）；
+4. mailbox `ALLOW_ALL_DEVS`（`-tbxnoallowall` 跳过）；
+5. `ICM_DRIVER_READY`，记录 ROM / RAM 版本和安全级别。
+
+Linux 在这里还会复位两个物理口，TBICMBridge 刻意不做。
+
+## 5. 事件
+
+- **设备接入。** SL1 下若设备尚未批准，发 `ICM_APPROVE_DEVICE`（`-tbxnoapprove` 跳过）。然后由工作线程在 250 ms 后调 `startRescan()`。
+- **设备断开。** 清掉所有非根 route 的影子，再 rescan。
+- 事件环可存 8 个事件，满了丢最旧的。
+
+## 6. 睡眠、唤醒与关机
+
+1. 苹果控制器的 `lateSleep` 照常发睡眠流量（照常影子化并得到应答）。
+2. `AppleThunderboltNHIType3::lateSleep` 调 `signalGo2Sx()`。ICM 处于加载状态时，TBICMBridge 先压住它（`GO2SX Deferred`）。
+3. 控制器 `lateSleep` 之后，TBICMBridge 发 mailbox `SAVE_DEVS` 和 `DRV_UNLOADS`，清空影子表。ICM 回到"没有驱动"的状态。
+4. 被压住的 GO2SX 在苹果 `waitForOk2Go2Sx()` 之前发出；如果苹果跳过了等待，就在 `lateSleep` 返回时补发。
+5. 唤醒时 `earlyWakeScan` / `wakeScan` 发现 ICM 已卸载，先重新握手。
+6. 关机、重启时 `systemWillShutdown` 发 `DRV_UNLOADS`。
+
+`-tbxnodefer` 恢复苹果原来的顺序（先 GO2SX）。
+
+## 7. 开机
+
+### 根交换机重试
+开机时接着设备，ICM 会应答 `DRIVER_READY`，但还在枚举设备，苹果第一次 `createRootSwitch()` 的读可能没有应答。ICM 活着而这次调用失败时，
+TBICMBridge 最多重试 5 次。每次重试前，把 NHI 端口（由 `getNHIPort()` 取得，并确认是 `IOThunderboltPort`）设回 busy，和苹果第一次调用一样；
+重试仍失败就设回空闲。`getRootSwitch()` 一返回交换机就停止重试。
+
+### Domain UUID
+`IOThunderboltLocalNode` 从控制器或其父节点取 `ThunderboltUUID`，取不到时苹果每次开机随机生成。如果没有 `ThunderboltUUID`
+（例如 OpenCore `DeviceProperties` 没有注入），TBICMBridge 在苹果查找之前给 NHI 设一个：
+`SHA-1(命名空间 || "TBICMBridge Thunderbolt Domain UUID" || system-id)` 的前 16 字节，按版本 5 UUID 设置版本位和变体位。输入取
+`/efi/platform` 的 `system-id`，没有就用 `IOPlatformUUID`。每台机器固定，且无法反推出 SMBIOS UUID。`-tbxnouuid` 关闭。
+
+### 兜底 kick
+钩子装好 10 s 后（或唤醒 15 s 后）如果还没有扫描经过 TBICMBridge、ICM 也没有就绪，插件自己握手并调 `startRescan()`；每 10 s 重试，最多 3 次。
+
+## 8. 安全措施
+
+- 一律按符号名解析；转译路径不用结构体偏移。
+- 核心符号缺失、内存分配失败或挂钩失败：记一行日志，保持不启用。
+- NHI 不是 Alpine Ridge、ICM 未启用或不在 CM 模式：不握手。只要 `ICM_EN` 置位就保持转译，苹果的写永远不会到达 ICM 管理的路由器。
+- ICM 卸载期间不访问 MMIO；读到全 1 说明控制器已断电，不改变任何状态。
+- 影子表、pending 和轨迹由自旋锁保护；mailbox、`IOSleep` 和 `submitSynchronous()` 只在 thread call 或苹果的扫描线程里调用。
+- 不发布内核指针。内核 slide 只在 `-tbxdiag` 时发布。
+- `-tbxoff` 和安全模式下插件不启动。
+
+## 9. 开机注入链
+
+| 步骤 | 发生在哪里 | 做了什么 |
+|---|---|---|
+| 1 | OpenCore | 按 `Kernel → Add` 的顺序把 Lilu 和 TBICMBridge 追加进内存中的内核集合；`MinKernel` / `MaxKernel` 限定 Darwin 23–24 |
+| 2 | 加载 kext | `OSBundleRequired = Root`，依赖 Lilu，匹配 `IOResources`：在第一轮匹配中加载，排在 Lilu 之后 |
+| 3 | `TBICMBridge_kern_start` | Lilu `requestAccess()`、`shouldLoad()`（检查 `-tbxoff`、内核版本、安全模式），登记 IOThunderboltFamily 和 AppleThunderboltNHI；此时还不打补丁 |
+| 4 | 控制台启动 | Lilu 关闭登记；再晚的插件会得到 `TooLate` |
+| 5 | Lilu 激活 | 按 bundle id 在已加载的内核集合里找到 IOThunderboltFamily 并读取符号；装上自己的 kext 加载监听 |
+| 6 | IOThunderboltFamily 加载 | Lilu 核对二进制 UUID 后回调 TBICMBridge：解析符号、挂钩、置 `hooksReady`，这时 kext 还没开始运行 |
+| 7 | 兜底一 | 如果 family 比 Lilu 激活还早加载，Lilu 会补处理已加载的 kext |
+| 8 | 兜底二 | 第 7 节的兜底 kick |
+| 9 | 常驻 | 插件自己的 IOService 一直驻留，被挂钩的代码不会被卸载 |
+
+日志的预期顺序（`log show --last boot --predicate 'eventMessage CONTAINS "TBICMBridge"'`）：
+`TBICMBridge starting` → `IOThunderboltFamily loaded` → `hooks installed` → `IOThunderboltController found`
+→ `ICM firmware is running` → `[scan] ICM ready`。
+
+## 10. IORegistry 状态
+
+以 `TBICMBridge` 字典发布在 `IOThunderboltController` 上，每 5 s 一次（`-tbxdiag` 时 1 s），握手、ICM 事件、rescan 后立即发布。
+
+| 键 | 含义 |
+|---|---|
+| `ICM State`、`FW Mode`、`Security Level`、`ICM ROM`、`ICM RAM` | 握手得到的 ICM 状态 |
+| `Translating`、`Mode`、`Write Policy`、`Shadow Mode`、`Diagnostics` | 当前配置 |
+| `TX by PDF`、`RX by PDF` | 按类型统计的包数 |
+| `Writes Shadowed`、`Writes Passed`、`Reads Overlaid`、`Reads Unattributed`、`Requests Swallowed`、`Shadow Auto-Unpinned`、`Shadow Full`、`EEPROM Ops`、`TX Unmapped` | 转译计数 |
+| `ICM Commands`、`ICM Command Failures`、`ICM Events`、`ICM Stray Responses`、`Approvals`、`Rescans`、`Kicks` | ICM 通道计数 |
+| `Hidden Adapters`、`PCI Devices Behind Upstream`、`Adapter Reads Hidden` | 适配器隐藏 |
+| `GO2SX Deferred`、`Defer GO2SX` | 睡眠顺序 |
+| `Root Switch Retries` | 开机重试 |
+| `Log` | 最近 256 行生命周期日志 |
+| `Trace` | 最近 1024 个包（仅 `-tbxdiag` / `-tbxdbg`），用 `tools/tbxtrace.py` 解码 |

@@ -1,0 +1,798 @@
+//
+//  tbx_icm.cpp
+//  TBICMBridge
+//
+//  Talking to the Intel ICM the way Linux does in ICM mode (drivers/thunderbolt/icm.c, AR path):
+//    * firmware status / mode / mailbox through NHI BAR0 (MMIO),
+//    * ICM_DRIVER_READY before anything reads router config space,
+//    * ICM events -> IOThunderboltConnectionManager::startRescan(),
+//    * system sleep: SAVE_DEVS + DRV_UNLOADS, wake: DRIVER_READY again.
+//
+//  ICM commands do not get their own ring access: they ride on an Apple
+//  IOThunderboltConfigReadCommand ("carrier") submitted with submitSynchronous(). The TX hook
+//  rewrites the carrier's frame into an ICM_CMD frame and the RX hook completes the carrier when
+//  the ICM_RESP arrives. Apple's control path therefore serialises our traffic with its own.
+//
+//  Deliberately NOT done (unlike Linux icm_firmware_init): resetting the physical ports.
+//  Whatever ICM has set up at boot stays up.
+//
+
+#include "tbx.hpp"
+#include <IOKit/pci/IOPCIDevice.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSArray.h>
+#include <libkern/libkern.h>
+#include <stdarg.h>
+#include <kern/clock.h>
+
+namespace tbx {
+
+static IOLock *gCarrierLock = nullptr;
+
+// ---------------------------------------------------------------------------------------------
+// NHI MMIO
+// ---------------------------------------------------------------------------------------------
+
+static inline uint32_t mmioRead(uint32_t off) {
+	return *reinterpret_cast<volatile uint32_t *>(g.nhi + off);
+}
+
+static inline void mmioWrite(uint32_t off, uint32_t v) {
+	*reinterpret_cast<volatile uint32_t *>(g.nhi + off) = v;
+}
+
+static IOService *controllerService() {
+	return reinterpret_cast<IOService *>(g.ctrl);
+}
+
+// Which downstream bridges exist behind the Alpine Ridge upstream bridge. Service plane above the
+// NHI: NHI -> IOPCI2PCIBridge -> downstream bridge 0 -> IOPCI2PCIBridge of the upstream bridge, whose
+// children are the downstream bridges (0 NHI, 1 and 4 PCIe hot-plug, 2 xHCI).
+static void detectHiddenAdapters(IOPCIDevice *nhiPci) {
+	g.hidePortMask = 0;
+	IORegistryEntry *e = nhiPci;
+	for (int i = 0; i < 3 && e; i++)
+		e = e->getParentEntry(gIOServicePlane);
+	uint32_t present = 0;
+	if (e) {
+		if (OSIterator *it = e->getChildIterator(gIOServicePlane)) {
+			while (OSObject *o = it->getNextObject())
+				if (IOPCIDevice *d = OSDynamicCast(IOPCIDevice, o))
+					present |= 1U << (d->getDeviceNumber() & 31);
+			it->release();
+		}
+	}
+	g.pciDevsBehindUp = present;
+	if (g.hideOverride != ~0ULL) {
+		g.hidePortMask = g.hideOverride;
+		TBXLOG("PCI devices behind the upstream bridge 0x%x; host adapters reported inactive 0x%llx (tbxhide)",
+		       present, (unsigned long long)g.hidePortMask);
+		return;
+	}
+	// The NHI's own downstream bridge is device 0: without it we are not where we think we are.
+	if (!(present & 1)) {
+		TBXLOG("PCI topology above the NHI not recognised (devices 0x%x), hiding no adapter", present);
+		return;
+	}
+	// Intel host routers: PCIe down adapter 6 sits behind downstream bridge 1, adapter 7 behind
+	// bridge 4 (the "PCI Device" Apple publishes on those ports).
+	static const struct { uint8_t port, dev; } kPcieDown[] {{6, 1}, {7, 4}};
+	for (auto &m : kPcieDown)
+		if (!(present & (1U << m.dev)))
+			g.hidePortMask |= 1ULL << m.port;
+	TBXLOG("PCI devices behind the upstream bridge 0x%x; host adapters reported inactive 0x%llx",
+	       present, (unsigned long long)g.hidePortMask);
+}
+
+static bool mapNhi() {
+	if (g.nhi)
+		return true;
+	IOService *s = controllerService();
+	IOPCIDevice *pci = nullptr;
+	for (int depth = 0; s && depth < 8; depth++) {
+		pci = OSDynamicCast(IOPCIDevice, s);
+		if (pci)
+			break;
+		s = s->getProvider();
+	}
+	if (!pci) {
+		TBXLOG("cannot find the NHI IOPCIDevice above IOThunderboltController");
+		return false;
+	}
+
+	uint16_t vendor = pci->configRead16(kIOPCIConfigVendorID);
+	uint16_t device = pci->configRead16(kIOPCIConfigDeviceID);
+	g.nhiDevice = device;
+	if (!isAlpineRidgeNHI(vendor, device)) {
+		TBXLOG("NHI %04x:%04x is not an Alpine Ridge NHI, staying in pass-through", vendor, device);
+		g.icmState = IcmState::NotSupported;
+		return false;
+	}
+	detectHiddenAdapters(pci);
+
+	IOMemoryMap *map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
+	if (!map || map->getLength() < kNhiBar0MinSize) {
+		TBXLOG("cannot map NHI BAR0 (%s)", map ? "too small" : "map failed");
+		OSSafeReleaseNULL(map);
+		return false;
+	}
+	g.nhiMap = map;
+	g.nhi = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+	TBXLOG("NHI %04x:%04x BAR0 mapped, FW_STS 0x%08x OUTMAIL 0x%08x", vendor, device,
+	       mmioRead(REG_FW_STS), mmioRead(REG_OUTMAIL_CMD));
+	return true;
+}
+
+// Linux nhi_mailbox_cmd(): 500 ms budget.
+static IOReturn mailbox(uint32_t cmd, uint32_t data) {
+	if (!g.nhi)
+		return kIOReturnNotReady;
+	mmioWrite(REG_INMAIL_DATA, data);
+	uint32_t v = mmioRead(REG_INMAIL_CMD);
+	if (v == 0xffffffffU)
+		return kIOReturnNoDevice;
+	v &= ~(REG_INMAIL_CMD_MASK | REG_INMAIL_ERROR);
+	v |= REG_INMAIL_OP_REQUEST | cmd;
+	mmioWrite(REG_INMAIL_CMD, v);
+	for (int i = 0; i < 500; i++) {
+		v = mmioRead(REG_INMAIL_CMD);
+		if (v == 0xffffffffU)
+			return kIOReturnNoDevice;
+		if (!(v & REG_INMAIL_OP_REQUEST))
+			break;
+		IOSleep(1);
+	}
+	if (v & REG_INMAIL_OP_REQUEST)
+		return kIOReturnTimeout;
+	if (v & REG_INMAIL_ERROR)
+		return kIOReturnIOError;
+	return kIOReturnSuccess;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Carrier: ICM request/response through Apple's control path
+// ---------------------------------------------------------------------------------------------
+
+static bool ensureCarrier() {
+	if (g.carrier)
+		return true;
+	if (!g.ctrl)
+		return false;
+	ConfigCommand *c = g.fn.readWithController(g.ctrl);
+	if (!c) {
+		TBXLOG("IOThunderboltConfigReadCommand::withController failed");
+		return false;
+	}
+	g.fn.cmdSetRoute(c, 0);
+	g.fn.readSetSpace(c, CFG_SWITCH);
+	g.fn.readSetLength(c, 1);
+	g.fn.readSetOffset(c, 0);
+	g.fn.readSetPort(c, 0);
+	g.carrierBuf = IOBufferMemoryDescriptor::withCapacity(kMaxPacket, kIODirectionIn);
+	if (g.carrierBuf)
+		g.fn.readSetRespMD(c, g.carrierBuf);
+	g.carrier = c;
+	return true;
+}
+
+static IOReturn icmRequest(const void *req, uint32_t reqLen, void *resp, uint32_t respCap, uint32_t *respLen) {
+	if (respLen)
+		*respLen = 0;
+	if (!gCarrierLock)
+		return kIOReturnNotReady;
+
+	IOLockLock(gCarrierLock);
+	IOReturn ret = kIOReturnNotReady;
+	do {
+		if (!ensureCarrier())
+			break;
+		uint32_t n = (reqLen + 3) & ~3U;
+		if (n == 0 || n > kMaxPacket - 4) {
+			ret = kIOReturnBadArgument;
+			break;
+		}
+		bzero(g.icmReq, sizeof(g.icmReq));
+		memcpy(g.icmReq, req, reqLen);
+		g.icmReqLen = n;
+		g.icmRespLen = 0;
+		g.icmRespReady = false;
+		g.carrierInFlight = false;
+		g.carrierArmed = true;
+
+		int st = g.fn.cmdSubmitSync(g.carrier);
+
+		g.carrierArmed = false;
+		__atomic_store_n(&g.carrierInFlight, false, __ATOMIC_RELEASE);   // a late ICM_RESP is now stray
+		g.stats.icmCommands++;
+
+		const IcmHdr *qh = static_cast<const IcmHdr *>(req);
+		const IcmHdr *rh = reinterpret_cast<const IcmHdr *>(g.icmResp);
+		if (!g.icmRespReady) {
+			ret = st ? st : kIOReturnNotResponding;
+		} else if (g.icmRespLen < sizeof(IcmHdr) || rh->code != qh->code) {
+			ret = kIOReturnIOError;
+		} else {
+			uint32_t c = g.icmRespLen < respCap ? g.icmRespLen : respCap;
+			memcpy(resp, g.icmResp, c);
+			if (respLen)
+				*respLen = c;
+			ret = (rh->flags & ICM_FLAGS_ERROR) ? kIOReturnError : kIOReturnSuccess;
+		}
+		if (ret != kIOReturnSuccess) {
+			g.stats.icmCommandFailures++;
+			TBXLOG("ICM command 0x%02x failed: 0x%x (submit 0x%x, resp %d len %u)",
+			       qh->code, ret, st, g.icmRespReady, g.icmRespLen);
+		}
+	} while (0);
+	IOLockUnlock(gCarrierLock);
+	return ret;
+}
+
+// ---------------------------------------------------------------------------------------------
+// ICM state machine
+// ---------------------------------------------------------------------------------------------
+
+static const char *stateName(IcmState s) {
+	switch (s) {
+		case IcmState::Unknown:      return "unknown";
+		case IcmState::NotIcm:       return "not-icm";
+		case IcmState::NotSupported: return "not-supported";
+		case IcmState::SafeMode:     return "safe-mode";
+		case IcmState::NoResponse:   return "no-response";
+		case IcmState::Ready:        return "ready";
+		case IcmState::Unloaded:     return "unloaded";
+	}
+	return "?";
+}
+
+void noteController(Controller *ctrl) {
+	if (ctrl && !g.ctrl) {
+		g.ctrl = ctrl;
+		TBXLOG("IOThunderboltController found");
+	}
+}
+
+static void findController() {
+	if (g.ctrl)
+		return;
+	OSDictionary *match = IOService::serviceMatching("IOThunderboltController");
+	if (!match)
+		return;
+	IOService *svc = IOService::copyMatchingService(match);
+	match->release();
+	if (!svc)
+		return;
+	if (!g.fn.mcController || OSMetaClassBase::safeMetaCast(svc, g.fn.mcController))
+		noteController(reinterpret_cast<Controller *>(svc));
+	svc->release();   // IOThunderboltController outlives us; no extra reference kept
+}
+
+// Cheap probe from IOThunderboltController::poweredStart(): decide early whether Apple's writes
+// must be kept away from the hardware.
+static void probeIcmLocked() {
+	if (g.mode == 0 || !mapNhi())
+		return;
+	uint32_t fw = mmioRead(REG_FW_STS);
+	if (fw == 0xffffffffU) {
+		// Controller not powered (RTD3): we cannot tell yet whether the ICM owns the fabric.
+		// ensureIcmReady() decides at Apple's first scan, before Apple sends anything.
+		TBXLOG("NHI reads all-ones at poweredStart: ICM state decided at the first scan");
+		return;
+	}
+	g.fwStsSeen = fw;
+	if (fw & REG_FW_STS_ICM_EN) {
+		g.translate = true;
+		TBXLOG("ICM firmware is running (FW_STS 0x%08x): Apple writes will be shadowed", fw);
+	} else {
+		g.icmState = IcmState::NotIcm;
+		g.translate = false;
+		TBXLOG("ICM firmware not running (FW_STS 0x%08x): pass-through", fw);
+	}
+}
+
+// Same lock as ensureIcmReady(): mapNhi() and the ICM state are only changed under it.
+static void probeIcm() {
+	if (!g.icmLock)
+		return;
+	IOLockLock(g.icmLock);
+	probeIcmLocked();
+	IOLockUnlock(g.icmLock);
+}
+
+bool ensureIcmReady(const char *why) {
+	if (!g.hooksReady || g.mode == 0 || !g.icmLock)
+		return false;
+	findController();
+
+	bool ok = false;
+	IOLockLock(g.icmLock);
+	do {
+		if (g.icmState == IcmState::Ready) {
+			ok = true;
+			break;
+		}
+		if (g.icmState == IcmState::NotIcm || g.icmState == IcmState::NotSupported ||
+		    g.icmState == IcmState::SafeMode)
+			break;
+		if (!g.ctrl || !mapNhi())
+			break;
+
+		uint32_t fw = mmioRead(REG_FW_STS);
+		if (fw == 0xffffffffU) {
+			TBXLOG("[%s] NHI reads all-ones, controller powered off?", why);
+			break;
+		}
+		if (!(fw & REG_FW_STS_ICM_EN)) {
+			g.icmState = IcmState::NotIcm;
+			g.translate = false;
+			TBXLOG("[%s] ICM not running (FW_STS 0x%08x), pass-through", why, fw);
+			break;
+		}
+		g.translate = true;
+
+		// icm_ar_get_mode(): wait for NVM authentication, 60 x 50 ms
+		for (int i = 0; i < 60 && !(mmioRead(REG_FW_STS) & REG_FW_STS_NVM_AUTH_DONE); i++)
+			IOSleep(50);
+		g.fwStsSeen = mmioRead(REG_FW_STS);
+		g.outmailSeen = mmioRead(REG_OUTMAIL_CMD);
+		g.fwMode = (g.outmailSeen & REG_OUTMAIL_CMD_OPMODE_MASK) >> REG_OUTMAIL_CMD_OPMODE_SHIFT;
+		if (g.fwMode == NHI_FW_SAFE_MODE) {
+			g.icmState = IcmState::SafeMode;
+			TBXLOG("[%s] ICM firmware in safe mode", why);
+			break;
+		}
+		if (g.fwMode != NHI_FW_CM_MODE) {
+			// Linux refuses to drive the firmware in this mode, so do we. ICM_EN is still set,
+			// i.e. the firmware owns the fabric: keep shadowing Apple's writes (g.translate stays).
+			TBXLOG("[%s] ICM firmware in unexpected mode %u (Linux refuses this too), no handshake", why, g.fwMode);
+			g.icmState = IcmState::NotSupported;
+			break;
+		}
+		if (g.allowAllDevs) {
+			IOReturn mr = mailbox(NHI_MAILBOX_ALLOW_ALL_DEVS, 0);
+			TBXDBG("[%s] mailbox ALLOW_ALL_DEVS -> 0x%x", why, mr);
+		}
+
+		IcmDriverReady rq {};
+		rq.hdr.code = ICM_DRIVER_READY;
+		IcmArDriverReadyResp rp {};
+		uint32_t rl = 0;
+		IOReturn r = icmRequest(&rq, sizeof(rq), &rp, sizeof(rp), &rl);
+		if (r != kIOReturnSuccess || rl < sizeof(rp)) {
+			g.icmState = IcmState::NoResponse;
+			TBXLOG("[%s] ICM_DRIVER_READY not answered (0x%x, %u bytes). Writes stay shadowed.", why, r, rl);
+			break;
+		}
+		g.romver = rp.romver;
+		g.ramver = rp.ramver;
+		g.icmInfo = rp.info;
+		g.securityLevel = rp.info & ICM_AR_INFO_SLEVEL_MASK;
+		g.rtd3 = (rp.hdr.flags & ICM_AR_FLAGS_RTD3) != 0;
+		g.icmState = IcmState::Ready;
+		ok = true;
+		TBXLOG("[%s] ICM ready: rom %u ram %u info 0x%04x security level %u rtd3 %d",
+		       why, g.romver, g.ramver, g.icmInfo, g.securityLevel, g.rtd3);
+	} while (0);
+	IOLockUnlock(g.icmLock);
+
+	schedulePublish();
+	return ok;
+}
+
+bool icmSleepPending() {
+	return g.nhi && (g.icmState == IcmState::Ready || g.icmState == IcmState::NoResponse);
+}
+
+void icmBeforeSleep() {
+	if (!g.icmLock)
+		return;
+	IOLockLock(g.icmLock);
+	if (g.nhi && (g.icmState == IcmState::Ready || g.icmState == IcmState::NoResponse)) {
+		// Linux icm_suspend(): icm_fr_save_devices() + NHI_MAILBOX_DRV_UNLOADS
+		uint32_t fw0 = mmioRead(REG_FW_STS), in0 = mmioRead(REG_INMAIL_CMD), out0 = mmioRead(REG_OUTMAIL_CMD);
+		IOReturn r1 = mailbox(NHI_MAILBOX_SAVE_DEVS, 0);
+		uint32_t in1 = mmioRead(REG_INMAIL_CMD);
+		IOReturn r2 = mailbox(NHI_MAILBOX_DRV_UNLOADS, 0);
+		uint32_t in2 = mmioRead(REG_INMAIL_CMD);
+		g.icmState = IcmState::Unloaded;
+		TBXLOG("sleep: SAVE_DEVS 0x%x DRV_UNLOADS 0x%x (before: FW_STS %08x INMAIL %08x OUTMAIL %08x; "
+		       "INMAIL after %08x / %08x)", r1, r2, fw0, in0, out0, in1, in2);
+	}
+	IOLockUnlock(g.icmLock);
+	// Everything Apple wrote before sleep is meaningless after the controller loses power;
+	// Apple re-configures during its wake scan and the shadow is rebuilt from that.
+	shadowClear(false);
+	pendingClear();
+	if (g.mode)
+		scheduleKick(15000);
+}
+
+void icmBeforeShutdown() {
+	if (!g.icmLock)
+		return;
+	IOLockLock(g.icmLock);
+	if (g.nhi && (g.icmState == IcmState::Ready || g.icmState == IcmState::NoResponse)) {
+		IOReturn r = mailbox(NHI_MAILBOX_DRV_UNLOADS, 0);
+		g.icmState = IcmState::Unloaded;
+		TBXLOG("shutdown: DRV_UNLOADS 0x%x", r);
+	}
+	IOLockUnlock(g.icmLock);
+}
+
+// ---------------------------------------------------------------------------------------------
+// ICM events
+// ---------------------------------------------------------------------------------------------
+
+void queueIcmEvent(const uint8_t *wire, uint32_t len) {
+	g.stats.icmEvents++;
+	if (!g.lock || !g.evCall || len < 8)
+		return;
+	uint32_t n = (len - 4) & ~3U;                   // strip CRC
+	IOSimpleLockLock(g.lock);
+	IcmEvent &ev = g.events[g.evHead % kEventSlots];
+	for (uint32_t i = 0; i < n; i += 4)
+		wrRaw(ev.data + i, rdBE(wire + i));
+	ev.len = n;
+	g.evHead++;
+	if (g.evHead - g.evTail > kEventSlots)
+		g.evTail = g.evHead - kEventSlots;          // drop the oldest
+	IOSimpleLockUnlock(g.lock);
+	thread_call_enter(g.evCall);
+}
+
+static bool popEvent(IcmEvent *out) {
+	bool have = false;
+	IOSimpleLockLock(g.lock);
+	if (g.evTail != g.evHead) {
+		*out = g.events[g.evTail % kEventSlots];
+		g.evTail++;
+		have = true;
+	}
+	IOSimpleLockUnlock(g.lock);
+	return have;
+}
+
+static void approveDevice(const IcmFrEventDeviceConnected *e) {
+	IcmFrApproveDevice rq {};
+	rq.hdr.code = ICM_APPROVE_DEVICE;
+	memcpy(rq.ep_uuid, e->ep_uuid, sizeof(rq.ep_uuid));
+	rq.connection_key = e->connection_key;
+	rq.connection_id = e->connection_id;
+	IcmFrApproveDevice rp {};
+	uint32_t rl = 0;
+	IOReturn r = icmRequest(&rq, sizeof(rq), &rp, sizeof(rp), &rl);
+	g.stats.approvals++;
+	TBXLOG("approve device key %u id %u -> 0x%x", e->connection_key, e->connection_id, r);
+}
+
+static void eventThread(thread_call_param_t, thread_call_param_t) {
+	IcmEvent ev;             // ~260 bytes on the stack; a thread call may run on several threads
+	bool rescan = false;
+	while (popEvent(&ev)) {
+		if (ev.len < sizeof(IcmHdr))
+			continue;
+		const IcmHdr *h = reinterpret_cast<const IcmHdr *>(ev.data);
+		switch (h->code) {
+			case ICM_EVENT_DEVICE_CONNECTED: {
+				if (ev.len < offsetof(IcmFrEventDeviceConnected, ep_name))
+					break;
+				auto e = reinterpret_cast<const IcmFrEventDeviceConnected *>(ev.data);
+				uint16_t li = e->link_info;
+				TBXLOG("ICM: device connected link %u depth %u approved %d rejected %d boot %d key %u id %u",
+				       li & ICM_LINK_INFO_LINK_MASK, (li & ICM_LINK_INFO_DEPTH_MASK) >> ICM_LINK_INFO_DEPTH_SHIFT,
+				       !!(li & ICM_LINK_INFO_APPROVED), !!(li & ICM_LINK_INFO_REJECTED), !!(li & ICM_LINK_INFO_BOOT),
+				       e->connection_key, e->connection_id);
+				// Before DRIVER_READY the ICM approved devices by itself. In SL1 it now waits for us;
+				// keep the old behaviour so hot-plug works exactly as before.
+				if (!(li & (ICM_LINK_INFO_APPROVED | ICM_LINK_INFO_REJECTED)) && g.autoApprove &&
+				    g.securityLevel == SL_USER)
+					approveDevice(e);
+				rescan = true;
+				break;
+			}
+			case ICM_EVENT_DEVICE_DISCONNECTED: {
+				uint16_t li = ev.len >= sizeof(IcmFrEventDeviceDisconnected)
+					? reinterpret_cast<const IcmFrEventDeviceDisconnected *>(ev.data)->link_info : 0;
+				TBXLOG("ICM: device disconnected link %u depth %u", li & ICM_LINK_INFO_LINK_MASK,
+				       (li & ICM_LINK_INFO_DEPTH_MASK) >> ICM_LINK_INFO_DEPTH_SHIFT);
+				shadowClear(true);
+				rescan = true;
+				break;
+			}
+			case ICM_EVENT_XDOMAIN_CONNECTED:
+			case ICM_EVENT_XDOMAIN_DISCONNECTED:
+				TBXLOG("ICM: XDomain %s", h->code == ICM_EVENT_XDOMAIN_CONNECTED ? "connected" : "disconnected");
+				rescan = true;
+				break;
+			case ICM_EVENT_RTD3_VETO:
+				TBXLOG("ICM: RTD3 veto");
+				break;
+			default:
+				TBXLOG("ICM: event 0x%02x (%u bytes)", h->code, ev.len);
+				break;
+		}
+	}
+	if (rescan)
+		scheduleRescan(250);
+	schedulePublish();
+}
+
+static void rescanThread(thread_call_param_t, thread_call_param_t) {
+	if (!g.rescanOnEvent)
+		return;
+	if (!g.cm && g.ctrl && g.fn.ctrlGetConnMgr)
+		g.cm = g.fn.ctrlGetConnMgr(g.ctrl);
+	if (g.cm && g.fn.cmStartRescan) {
+		g.stats.rescans++;
+		TBXDBG("startRescan");
+		g.fn.cmStartRescan(g.cm);   // takes the controller gate itself; we hold nothing
+	}
+}
+
+void scheduleRescan(uint32_t delayMs) {
+	if (!g.rescanCall)
+		return;
+	uint64_t deadline;
+	clock_interval_to_deadline(delayMs, kMillisecondScale, &deadline);
+	thread_call_enter_delayed(g.rescanCall, deadline);
+}
+
+// ---------------------------------------------------------------------------------------------
+// IORegistry: IOThunderboltController -> "TBICMBridge" { ... }
+// ---------------------------------------------------------------------------------------------
+
+static void setNum(OSDictionary *d, const char *k, uint64_t v) {
+	if (OSNumber *n = OSNumber::withNumber(v, 64)) {
+		d->setObject(k, n);
+		n->release();
+	}
+}
+
+static void setStr(OSDictionary *d, const char *k, const char *v) {
+	if (OSString *s = OSString::withCString(v)) {
+		d->setObject(k, s);
+		s->release();
+	}
+}
+
+// ---------------------------------------------------------------------------------------------
+// Log ring (see TBXLOG in tbx.hpp)
+// ---------------------------------------------------------------------------------------------
+
+static constexpr uint32_t kLogLines = 256;
+static constexpr uint32_t kLogLineLen = 160;
+static char gLog[kLogLines][kLogLineLen];
+static uint32_t gLogNext = 0;
+static IOSimpleLock *gLogLock = nullptr;
+
+void initLog() {
+	if (!gLogLock)
+		gLogLock = IOSimpleLockAlloc();
+}
+
+void logLine(const char *fmt, ...) {
+	if (!gLogLock)
+		return;
+	char line[kLogLineLen];
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	int n = snprintf(line, sizeof(line), "%6llu.%03llu ", ns / 1000000000ULL, (ns / 1000000ULL) % 1000ULL);
+	if (n < 0 || n >= (int)sizeof(line))
+		n = 0;
+	va_list va;
+	va_start(va, fmt);
+	vsnprintf(line + n, sizeof(line) - (size_t)n, fmt, va);
+	va_end(va);
+	IOSimpleLockLock(gLogLock);
+	memcpy(gLog[gLogNext % kLogLines], line, sizeof(line));
+	gLogNext++;
+	IOSimpleLockUnlock(gLogLock);
+	__atomic_fetch_add(&g.gen, 1, __ATOMIC_RELAXED);
+}
+
+static OSArray *logSnapshot() {
+	if (!gLogLock)
+		return nullptr;
+	OSArray *a = OSArray::withCapacity(kLogLines);
+	if (!a)
+		return nullptr;
+	IOSimpleLockLock(gLogLock);
+	uint32_t end = gLogNext;
+	IOSimpleLockUnlock(gLogLock);
+	uint32_t start = end > kLogLines ? end - kLogLines : 0;
+	for (uint32_t i = start; i < end; i++) {
+		char line[kLogLineLen];
+		IOSimpleLockLock(gLogLock);
+		memcpy(line, gLog[i % kLogLines], sizeof(line));
+		IOSimpleLockUnlock(gLogLock);
+		line[kLogLineLen - 1] = '\0';
+		if (OSString *s = OSString::withCString(line)) {
+			a->setObject(s);
+			s->release();
+		}
+	}
+	return a;
+}
+
+// The dictionary used to be rebuilt only on handshakes, ICM events and rescans, so everything
+// Apple did after the handshake was invisible (first real boot: HAL counted 14 TX / 14 RX while
+// ioreg still showed the 1.7 s snapshot). Now the thread re-arms itself every second and rebuilds
+// whenever a trace or log entry was added since the last run; schedulePublish() forces a rebuild.
+// 1 s while diagnosing, 5 s otherwise (fewer idle wake-ups); schedulePublish() is immediate anyway.
+static constexpr uint32_t kPublishPeriodMs = 5000;
+static constexpr uint32_t kPublishPeriodDiagMs = 1000;
+static inline uint32_t publishPeriod() { return (g.diag || g.verbose) ? kPublishPeriodDiagMs : kPublishPeriodMs; }
+static volatile bool gPublishForce = false;
+static uint32_t gPublishedGen = 0;
+
+static void armPublish(uint32_t delayMs) {
+	if (!g.publishCall)
+		return;
+	uint64_t deadline;
+	clock_interval_to_deadline(delayMs, kMillisecondScale, &deadline);
+	thread_call_enter_delayed(g.publishCall, deadline);
+}
+
+static void publishThread(thread_call_param_t, thread_call_param_t) {
+	uint32_t gen = __atomic_load_n(&g.gen, __ATOMIC_RELAXED);
+	bool force = __atomic_exchange_n(&gPublishForce, false, __ATOMIC_RELAXED);
+	IOService *svc = controllerService();
+	if (!svc || (!force && gen == gPublishedGen)) {
+		armPublish(publishPeriod());
+		return;
+	}
+	OSDictionary *d = OSDictionary::withCapacity(52);
+	if (!d) {
+		armPublish(publishPeriod());
+		return;
+	}
+	gPublishedGen = gen;
+	uint64_t nowNs = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+	setNum(d, "Published At ms", nowNs / 1000000ULL);
+	setNum(d, "Publish Gen", gen);   // not "Generation": that name is Apple's topology counter
+	static const char *pdfNames[16] = {"0", "Read", "Write", "Error", "NotifyAck", "Event", "XDReq", "XDResp",
+	                                   "Override", "Reset", "ICMEvent", "ICMCmd", "ICMResp", "PrepSleep", "14", "15"};
+	setStr(d, "ICM State", stateName(g.icmState));
+	setNum(d, "Mode", g.mode);
+	setNum(d, "Write Policy", g.writePolicy);
+	setNum(d, "Shadow Mode", g.shadowMode);
+	setNum(d, "Translating", g.translate);
+	setNum(d, "NHI Device", g.nhiDevice);
+	setNum(d, "FW Mode", g.fwMode);
+	setNum(d, "Security Level", g.securityLevel);
+	setNum(d, "ICM ROM", g.romver);
+	setNum(d, "ICM RAM", g.ramver);
+	setNum(d, "ICM Info", g.icmInfo);
+	setNum(d, "RTD3", g.rtd3);
+	// last values read while the NHI was known to be awake (handshake / probe); no MMIO here
+	setNum(d, "FW_STS", g.fwStsSeen);
+	setNum(d, "OUTMAIL_CMD", g.outmailSeen);
+	setNum(d, "Writes Shadowed", g.stats.writesShadowed);
+	setNum(d, "Writes Passed", g.stats.writesPassed);
+	setNum(d, "Requests Swallowed", g.stats.requestsSwallowed);
+	setNum(d, "Reads Overlaid", g.stats.readsOverlaid);
+	setNum(d, "Shadow Auto-Unpinned", g.stats.shadowAutoUnpinned);
+	setNum(d, "Shadow Full", g.stats.shadowFull);
+	setNum(d, "ICM Commands", g.stats.icmCommands);
+	setNum(d, "ICM Command Failures", g.stats.icmCommandFailures);
+	setNum(d, "ICM Events", g.stats.icmEvents);
+	setNum(d, "ICM Stray Responses", g.stats.icmStrayResponses);
+	setNum(d, "Rescans", g.stats.rescans);
+	setNum(d, "Approvals", g.stats.approvals);
+	setNum(d, "Kicks", g.stats.kicks);
+	setNum(d, "TX Unmapped", g.stats.txUnmapped);
+	setNum(d, "Reads Unattributed", g.stats.readsUnattributed);
+	setNum(d, "EEPROM Ops", g.stats.eepromOps);
+	setNum(d, "Apple Scan Count", (uint64_t)(int64_t)g.scanNet);
+	setNum(d, "Apple Client Scan Count", (uint64_t)(int64_t)g.clientScanNet);
+	if (g.diag)                       // kernel slide only while diagnosing (ioreg is world-readable)
+		setNum(d, "KC Slide", g.kcSlide);
+	setNum(d, "PCI Devices Behind Upstream", g.pciDevsBehindUp);
+	setNum(d, "Hidden Adapters", g.hidePortMask);
+	setNum(d, "Adapter Reads Hidden", g.stats.adaptersHidden);
+	setNum(d, "GO2SX Deferred", g.stats.go2sxDeferred);
+	setNum(d, "Root Switch Retries", g.stats.rootRetries);
+	setNum(d, "Defer GO2SX", g.deferGo2Sx);
+	setNum(d, "Diagnostics", g.diag);
+
+	OSDictionary *tx = OSDictionary::withCapacity(16), *rx = OSDictionary::withCapacity(16);
+	for (int i = 0; i < 16 && tx && rx; i++) {
+		if (g.stats.tx[i]) setNum(tx, pdfNames[i], g.stats.tx[i]);
+		if (g.stats.rx[i]) setNum(rx, pdfNames[i], g.stats.rx[i]);
+	}
+	if (tx) { d->setObject("TX by PDF", tx); tx->release(); }
+	if (rx) { d->setObject("RX by PDF", rx); rx->release(); }
+
+	// Raw trace ring (TraceEntry[kTraceSize]) for offline decoding with tools/tbxtrace.py. Only
+	// recorded with -tbxdiag / -tbxdbg (0.1.0-pre.9), so only published then (24 KB per rebuild).
+	if (g.diag || g.verbose) {
+		if (OSData *t = OSData::withBytes(g.trace, sizeof(g.trace))) {
+			d->setObject("Trace", t);
+			t->release();
+		}
+		setNum(d, "Trace Next", g.traceNext);
+	}
+	if (OSArray *log = logSnapshot()) {
+		d->setObject("Log", log);
+		log->release();
+	}
+
+	svc->setProperty("TBICMBridge", d);
+	d->release();
+	armPublish(publishPeriod());
+}
+
+// Safety net. Apple only retries the root-switch read when something makes it scan again, and
+// without DRIVER_READY nothing will (no ICM events). The kick runs 10 s after the hooks are
+// installed and 15 s after every lateSleep (mach_absolute_time does not advance in S3, so that
+// is 15 s of awake time). If no scan has completed the handshake by then - hooks routed after
+// Apple's first scan, DRIVER_READY unanswered, or a wake path without wakeScan - it retries the
+// handshake and asks Apple to rescan. At most kMaxKicks attempts per arming.
+static constexpr uint32_t kMaxKicks = 3;
+static uint32_t gKickAttempts = 0;
+
+static void armKick(uint32_t delayMs) {
+	if (!g.kickCall)
+		return;
+	uint64_t deadline;
+	clock_interval_to_deadline(delayMs, kMillisecondScale, &deadline);
+	thread_call_enter_delayed(g.kickCall, deadline);
+}
+
+static void kickThread(thread_call_param_t, thread_call_param_t) {
+	findController();
+	if (!g.ctrl)
+		return;
+	if (!g.cm && g.fn.ctrlGetConnMgr)
+		g.cm = g.fn.ctrlGetConnMgr(g.ctrl);
+
+	IcmState st = g.icmState;
+	if (st == IcmState::Ready || st == IcmState::NotIcm || st == IcmState::NotSupported ||
+	    st == IcmState::SafeMode)
+		return;                                   // handshake done, or nothing to do
+
+	g.stats.kicks++;
+	TBXLOG("kick %u/%u: ICM state %s, connection manager %s", gKickAttempts + 1, kMaxKicks, stateName(st),
+	       g.cm ? "known" : "not yet seen");
+	if (ensureIcmReady("kick")) {
+		if (g.cm && g.fn.cmStartRescan) {
+			g.stats.rescans++;
+			g.fn.cmStartRescan(g.cm);             // Apple re-reads the root switch now that ICM answers
+		}
+	} else if (++gKickAttempts < kMaxKicks) {
+		armKick(10000);
+	}
+}
+
+void scheduleKick(uint32_t delayMs) {
+	gKickAttempts = 0;
+	armKick(delayMs);
+}
+
+void schedulePublish() {
+	gPublishForce = true;
+	if (g.publishCall && g.ctrl)
+		thread_call_enter(g.publishCall);   // moves a pending periodic run forward
+}
+
+bool initIcm() {
+	if (!g.icmLock) g.icmLock = IOLockAlloc();
+	if (!gCarrierLock) gCarrierLock = IOLockAlloc();
+	if (!g.evCall) g.evCall = thread_call_allocate(eventThread, nullptr);
+	if (!g.rescanCall) g.rescanCall = thread_call_allocate(rescanThread, nullptr);
+	if (!g.publishCall) g.publishCall = thread_call_allocate(publishThread, nullptr);
+	if (!g.kickCall) g.kickCall = thread_call_allocate(kickThread, nullptr);
+	return g.icmLock && gCarrierLock && g.evCall && g.rescanCall && g.publishCall && g.kickCall;
+}
+
+// Called from IOThunderboltController::poweredStart() hook.
+void controllerStarting(Controller *ctrl) {
+	noteController(ctrl);
+	probeIcm();
+}
+
+} // namespace tbx

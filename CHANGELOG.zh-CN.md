@@ -1,0 +1,112 @@
+# 更新日志 — The Lands Between（交界地）
+
+[English](CHANGELOG.md) | 简体中文
+
+本项目的重要改动都记在这里，版本号即 TBICMBridge kext 的版本号。格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循
+[语义化版本](https://semver.org/lang/zh-CN/)。
+
+`0.1.0` 是第一个正式版。之前的版本统一记为 `0.1.0-pre.N` 预览版：它们是在测试机上开发时的内部测试构建，
+没有作为下载发布过。每一步的思路和依据见 [docs/DEVELOPMENT.zh-CN.md](docs/DEVELOPMENT.zh-CN.md)。
+
+## 0.1.0 — 2026-12-17
+
+第一个正式版。
+
+### 功能
+- 在苹果 IOThunderboltFamily（软件连接管理器）和 Alpine Ridge 上的 Intel ICM 固件之间做转译：读交给硬件，
+  写记进影子，Reset / CM override / Prepare-to-sleep 在本地完成，ICM 的设备事件触发苹果的 rescan。
+- 在苹果第一次扫描之前完成 ICM 握手（`DRIVER_READY`）；SL1 下自动批准设备。
+- 睡眠和关机前卸载 ICM（`SAVE_DEVS` + `DRV_UNLOADS`）；苹果的 GO2SX 等 ICM 卸载完再发。
+- 没有 PCI 桥的主机 PCIe 下行适配器报告为未启用。
+- 开机时接着设备、ICM 还在枚举时，自动重试建根交换机。
+- 固件没有提供时，由本机推导一个固定的雷电 Domain UUID。
+- 在 IORegistry 发布状态、计数和生命周期日志；可选诊断（`-tbxdiag`）。
+
+### 相对 0.1.0-pre.9 的改动
+- 根交换机重试改用苹果的 `IOThunderboltConnectionManager::getNHIPort()` / `getRootSwitch()` 访问函数，
+  并检查对象类型，不再读固定的字段偏移。所需符号缺任何一个就不重试。
+- `IOThunderboltEEPROM::setCapabilityOffset` 的包装改为 `void`，与苹果的函数一致。
+- 安全模式下不再启动，开机按住 Shift 就能绕开插件。
+- 诊断关闭时每 5 s 发布一次状态（`-tbxdiag` 时 1 s）。
+
+### 相对 0.1.0-pre.9 的修复
+- `probeIcm()` 与 ICM 握手使用同一把锁。
+- 诊断用的隧道日志从正确的偏移读取 client 扫描计数（只影响 `-tbxdiag`）。
+
+### 相对 0.1.0-pre.9 的安全改进
+- Domain UUID 改为 system-id 的 SHA-1 名字型 UUID（版本 5 格式）。之前的异或推导可以反推出 SMBIOS 系统 UUID。
+  用过预览版的机器上，Domain UUID 会变一次。
+- 发布的日志里不再有内核指针；内核 slide 只在 `-tbxdiag` 时发布。
+
+## 0.1.0-pre.9 — 2026-12-16
+
+### 改动
+- 诊断默认关闭，`-tbxdiag` 打开（旧的 `-tbxnodiag` 仍可用）。
+- 包轨迹只在 `-tbxdiag` 或 `-tbxdbg` 时记录和发布；逐个写的日志只在诊断打开时记录。
+
+### 修复
+- 苹果的同步提交超时之后，迟到的 ICM 回包可能把载体命令再完成一次。现在回包用原子操作认领载体。
+- 只有 ICM 活着（`DRIVER_READY` 有应答）时才重试建根交换机，ICM 已卸载或没有应答时不重试。
+- 影子表项被复用或重写时清零读时间戳，自动解钉的计数不再被旧值带偏。
+- 纯监视模式（`tbxmode=0`）下睡眠后不再布置兜底定时器。
+- `poweredStart` 时 NHI 映射不可用会记一行日志，不再静默忽略。
+
+## 0.1.0-pre.8 — 2026-12-16
+
+### 新增
+- 开机时接着设备、ICM 还在枚举时，`createRootSwitch()` 最多重试 5 次，间隔约 0.8 s。
+- 没有 `ThunderboltUUID` 属性时，由本机推导固定的 Domain UUID（`-tbxnouuid` 关闭）。
+
+## 0.1.0-pre.7 — 2026-12-15
+
+### 新增
+- 没有 PCI 桥的主机 PCIe 下行适配器（单口 JHL6340 上的适配器 7）报告为未启用，苹果的 PCIe 上行适配器不再一直等它
+  （`tbxhide=` 可手动指定）。
+- GO2SX 等 ICM 卸载完再发（`-tbxnodefer` 恢复苹果原来的顺序）。
+
+### 修复
+- 接着设备时苹果的 `Generation` 卡在 -1；现在系统信息能列出设备。
+- 睡眠入口：`lateSleep` 从 11.1 s 降到 0.16 s。
+
+## 0.1.0-pre.6 — 2026-12-15
+
+### 新增
+- 在苹果扫描计数和 NHI / HAL 睡眠流程上加只记录的钩子。
+- 睡眠 mailbox 命令前后记录 `FW_STS` / `INMAIL` / `OUTMAIL` 原始值。
+
+### 改动
+- 自动解钉只统计间隔 2 s 以内的连续读。
+- 生命周期日志扩到 256 行。
+
+## 0.1.0-pre.5 — 2026-12-15
+
+### 修复
+- EEPROM 放行窗口限定在 switch 配置空间。
+
+### 改动
+- 包轨迹扩到 1024 条；EEPROM 位操作只计数，不进轨迹。
+- 每个被影子化的写都记录硬件原值、苹果写的值和掩码。
+
+## 0.1.0-pre.4 — 2026-12-15
+
+### 修复
+- 写回包认不出来：回包里的 port 是应答方的上行端口，不是请求的端口。地址比较改为忽略 port 字段，并以唯一的在途请求为准。
+- 读回包叠加影子时，使用在途读请求的端口。
+
+## 0.1.0-pre.3 — 2026-12-15
+
+### 新增
+- IORegistry 状态定期重新发布，新增生命周期日志 `Log`，缓存固件状态寄存器的值。
+
+## 0.1.0-pre.2 — 2026-12-15
+
+### 修复
+- `OSBundleCompatibleVersion` 大于 `CFBundleVersion`，内核拒绝加载。`build.sh` 现在会检查这条规则。
+- 代码审查修复：初始化只做一次；ICM 不在 CM 模式时也保持转译；异步错误包不再清掉待完成的写；ICM 卸载时不读 MMIO；
+  影子表回收墓碑；开机和睡眠后按 ICM 状态重试握手。
+
+## 0.1.0-pre.1 — 2026-12-15
+
+### 新增
+- 第一版实现：发送 / 接收咽喉钩子、按位掩码的写影子和自动解钉、EEPROM 放行窗口、借苹果载体命令发送 ICM 命令、
+  `DRIVER_READY` 握手、ICM 事件 → rescan、睡眠和关机时卸载 ICM、兜底 kick。
