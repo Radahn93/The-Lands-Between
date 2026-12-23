@@ -8,7 +8,46 @@ All notable changes to this project are documented here. Version numbers are tho
 
 `0.1.0` is the first public release. Everything before it is listed as `0.1.0-pre.N`: these were
 internal test builds made while the driver was being developed on the test machine and were never
-published as downloads. The reasoning behind each step is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+published as downloads. The same goes for 0.2.2 and 0.2.3: their changes are part of 0.2.4. The reasoning behind each step is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+
+## 0.2.4 — 2026-12-23
+
+macOS 26 support, and fixes from a third audit against Apple's binary.
+
+### Added
+- macOS 26 Tahoe (Darwin 25), checked against 26.7.5 (25G450):
+  - `IOThunderboltController::lateSleep()` became `lateSleep(bool)`. The hook uses whichever form exists.
+  - The default timeout of a control command dropped from 100 ms to 50 ms per try. While the ICM is in
+    charge, commands get the 100 ms back. Timeouts that Apple sets explicitly are left alone.
+- `tests/`: 45 user-space checks of the translation and ICM code.
+- `tools/check26.py`: checks the symbols the plugin needs against a kernel collection.
+- IORegistry counters `RX CRC Errors` and `Command Timeouts Restored`; ICM state `unusable` (the ICM is in
+  charge but cannot be driven at the moment, writes stay shadowed).
+
+### Changed
+- Root switch creation is retried by time instead of a fixed five times: at least 5 retries, until 2.4 s have
+  passed, at most 16. On macOS 15 this still means five.
+
+### Fixed
+- **Apple's plug-event register writes reached the hardware.** The EEPROM window let 8 registers through,
+  and `enablePlugEvents()` writes one of them (capability + 1). On the test machine this passed two writes per
+  sleep / wake cycle; no fault was traced to it. Now only the EEPROM control register (capability + 4, one
+  dword) passes.
+- The EEPROM window stayed open after its device was unplugged and during sleep. It now closes on both, and
+  when Apple's EEPROM object moves to another route.
+- Read and error responses with a bad CRC were used, and the overlay could give them a valid CRC. They are
+  now left to Apple, which rejects them and retries.
+- Passing conditions were remembered for the rest of the boot: NHI reading all-ones, NVM authentication
+  timing out, `ICM_EN` clear. They are now read again at the next scan, and once the ICM has been seen running,
+  Apple's writes are never passed through again in that boot.
+- A late response to an earlier ICM command could complete the current one. The command code is now compared
+  before the response is accepted.
+- Work queued before sleep or shutdown could still send ICM commands afterwards.
+- Going to sleep while a handshake was in flight could hang. The wait is now limited to 0.6 s.
+
+### Tested
+- On hardware with macOS 26.7.5 only. 0.2.4 has not been run on macOS 15 hardware. Details are in the
+  [README](README.md#status).
 
 ## 0.1.0 — 2026-12-17
 

@@ -3,7 +3,7 @@
 English | [简体中文](README.zh-CN.md)
 
 [![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)](LICENSE)
-![macOS 14–15, x86_64](https://img.shields.io/badge/macOS-14%E2%80%9315%20x86__64-lightgrey.svg)
+![macOS 14, 15 and 26, x86_64](https://img.shields.io/badge/macOS-14%20%2F%2015%20%2F%2026%20x86__64-lightgrey.svg)
 ![Lilu plugin](https://img.shields.io/badge/Lilu-plugin-orange.svg)
 ![Status: experimental](https://img.shields.io/badge/status-experimental-yellow.svg)
 
@@ -109,9 +109,10 @@ hypothesis at a time. The full account, with every test round, is in
    hypothesis and produced one fix, for example: write responses carry the responder's port, not the
    requested one; Apple waits for a PCI bridge that the single-port controller does not have; Apple
    signals GO2SX before the ICM is unloaded; at power-on the ICM is still busy with an attached device.
-6. **Audit against the binary before release.** Two independent audits checked every wrapper's
-   signature against Apple's code, replaced fixed offsets with Apple's accessors, removed kernel
-   pointers from user-readable output, and made the derived Domain UUID irreversible.
+6. **Audit against the binary.** Two audits before 0.1.0 checked every wrapper's signature against
+   Apple's code, replaced fixed offsets with Apple's accessors, removed kernel pointers from
+   user-readable output, and made the derived Domain UUID irreversible. A third one after the release
+   found a register write that still reached the hardware; 0.2.4 fixes it.
 
 Technical reference (hook table, translation rules, sleep sequence, boot-time injection chain):
 [docs/DESIGN.md](docs/DESIGN.md).
@@ -122,11 +123,24 @@ Technical reference (hook table, translation rules, sleep sequence, boot-time in
 |---|---|
 | Machine | Intel NUC8i5BEK (Bean Canyon), SMBIOS `Macmini8,1` |
 | Controller | Alpine Ridge C 2C / JHL6340 (NHI `8086:15d9`) |
-| macOS | 15.8.3 (24H241), IOThunderboltFamily 9.3.3, AppleThunderboltNHI 7.2.81 |
+| macOS | 26.7.5 (25G450) with 0.2.4; 15.8.3 (24H241) with 0.1.0. Both ship IOThunderboltFamily 9.3.3 and AppleThunderboltNHI 7.2.81, but the binaries differ |
 | Boot loader | OpenCore with Lilu 1.7.2 ([example config](examples/README.md)) |
 | Device | Samsung Portable SSD X5 (Thunderbolt 3) |
 
-Verified with 0.1.0 on that machine:
+Verified on macOS 26.7.5 with 0.2.4 and with 0.2.3, the internal build before it (0.2.4 only changes how
+long root switch creation is retried):
+
+| Test | Build | Result |
+|---|---|---|
+| cold boot with the X5 attached | 0.2.3, 0.2.4 | device listed; root switch created on the 4th retry, about 0.8 s after `DRIVER_READY` |
+| boot without a device | 0.2.3, 0.2.4 | `ICM State = ready`, bus shown |
+| hot-plug and unplug | 0.2.3 | device appears and disappears normally |
+| sleep / wake without a device and with the X5 | 0.2.3 | ICM unloaded cleanly each time, device back after wake, unplug after wake works |
+
+ICM command failures and CRC errors were 0 throughout.
+
+Verified on macOS 15.8.3 with 0.1.0. **0.2.4 has not been run on macOS 15 hardware**; there it is covered
+only by the [user-space tests](#build-from-source):
 
 - System Information shows the Thunderbolt bus (vendor, device name, UID, firmware version, port)
   and the attached device.
@@ -153,8 +167,8 @@ UIDs, the Domain UUID and the computer name are masked.
 
 - Alpine Ridge NHI only: `8086:1575`, `1577`, `15bf`, `15d2`, `15d9`. Titan Ridge uses a different
   `DRIVER_READY` layout and is refused (the plugin stays in pass-through).
-- macOS 14 Sonoma – 15 Sequoia (Darwin 23–24); only 15.8.3 has been tested. Lilu will not start the
-  plugin on other versions unless you add `-tbxbeta`.
+- macOS 14 Sonoma, 15 Sequoia and 26 Tahoe (Darwin 23–25); only 15.8.3 and 26.7.5 have been tested (see
+  [Status](#status)). Lilu will not start the plugin on other versions unless you add `-tbxbeta`.
 - ICM security level 0 or 1 (devices are approved automatically in SL1). SL2 (secure connect) and SL3
   are not implemented.
 - PCIe hot-plug must already work through ACPI on your machine; TBICMBridge does not replace it.
@@ -171,8 +185,11 @@ UIDs, the Domain UUID and the computer name are masked.
 3. In `config.plist` → `Kernel` → `Add`, add an entry **right after Lilu**
    ([`examples/Kernel-Add-snippet.plist`](examples/Kernel-Add-snippet.plist)):
    `BundlePath = TBICMBridge.kext`, `ExecutablePath = Contents/MacOS/TBICMBridge`,
-   `PlistPath = Contents/Info.plist`, `MinKernel = 23.0.0`, `MaxKernel = 24.99.99`, `Enabled = true`.
+   `PlistPath = Contents/Info.plist`, `MinKernel = 23.0.0`, `MaxKernel = 25.99.99`, `Enabled = true`.
 4. Reboot and open System Information → Thunderbolt/USB4.
+
+Updating from 0.1.0: replace the kext and raise `MaxKernel` to `25.99.99`, otherwise OpenCore does not load
+it on macOS 26.
 
 To turn it off without removing it, add the boot-arg `-tbxoff`, or boot into Safe Mode (hold Shift):
 the plugin does not start in Safe Mode. To remove it, delete the `Kernel → Add` entry and the kext.
@@ -185,7 +202,7 @@ the plugin does not start in Safe Mode. To remove it, delete the `Kernel → Add
 | `-tbxdiag` | off | diagnostics: logging-only hooks, per-write log lines, packet trace in the IORegistry |
 | `-tbxdbg` | off | every control packet to the kernel log (very verbose) |
 | `tbxmode=0` | 1 | 0 = count and trace only, change nothing, no ICM handshake |
-| `tbxwr=` | 1 | 0 = shadow every write; 1 = let the EEPROM bit-bang registers through (needed for device names); 2 = let every write through (**diagnostic only**) |
+| `tbxwr=` | 1 | 0 = shadow every write; 1 = let the EEPROM control register through (needed for device names); 2 = let every write through (**diagnostic only**) |
 | `tbxshadow=` | 0 | 0 = pin only the bits Apple changed; 1 = pin the whole dword |
 | `tbxunpin=` | 32 | give a pinned dword back to the hardware after N reads in a burst (0 = never) |
 | `tbxhide=` | auto | bit mask of host PCIe down adapters to report as inactive (`0x80` = adapter 7) |
@@ -221,6 +238,16 @@ and output folders. The script checks the Info.plist version rules and lists eve
 GitHub Actions builds every push and attaches the zip to a release when a `v*` tag is pushed
 ([`.github/workflows/build.yml`](.github/workflows/build.yml)).
 
+```bash
+./tests/run.sh                                      # 45 checks in user space, no kext is loaded
+python3 tools/check26.py <kext binary> <BootKC> <Lilu binary>   # symbols against a kernel collection
+```
+
+The tests run the real translation and ICM sources against a simulated kernel, firmware and Apple driver:
+they show what the plugin decides, not how the hardware reacts. `check26.py` confirms that every Apple
+function the plugin looks up exists in that macOS build. All three arguments are optional; see the top of
+the file for the defaults.
+
 ## Repository layout
 
 ```
@@ -231,7 +258,9 @@ TBICMBridge/          kext sources
   tbx.hpp, tbx_protocol.hpp   state and Thunderbolt / ICM protocol definitions
   Info.plist
 build.sh              command-line build (no Xcode project)
-tools/                collect.sh (report), tbxtrace.py (trace decoder), kcextract.py / kcinfo.py (kernel collection tools)
+tests/                user-space checks (run.sh)
+tools/                collect.sh (report), tbxtrace.py (trace decoder), kcextract.py / kcinfo.py (kernel collection tools),
+                      check26.py (symbol check against a macOS build)
 docs/                 DEVELOPMENT (how it was built), DESIGN (technical reference), English and Chinese
 examples/             OpenCore snippet and the test machine's config.plist (identifiers removed)
 ```

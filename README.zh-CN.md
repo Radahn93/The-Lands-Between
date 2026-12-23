@@ -3,7 +3,7 @@
 [English](README.md) | 简体中文
 
 [![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)](LICENSE)
-![macOS 14–15, x86_64](https://img.shields.io/badge/macOS-14%E2%80%9315%20x86__64-lightgrey.svg)
+![macOS 14、15 和 26，x86_64](https://img.shields.io/badge/macOS-14%20%2F%2015%20%2F%2026%20x86__64-lightgrey.svg)
 ![Lilu plugin](https://img.shields.io/badge/Lilu-plugin-orange.svg)
 ![Status: experimental](https://img.shields.io/badge/status-experimental-yellow.svg)
 
@@ -90,8 +90,9 @@ flowchart LR
    [`tools/collect.sh`](tools/collect.sh) 一次收集一轮。每一轮确认或否定一个假设，并带来一处修复，例如：
    写回包里的端口是应答方的端口，不是请求的端口；苹果在等一个单口控制器上根本不存在的 PCI 桥；
    苹果在 ICM 卸载之前就发了 GO2SX；开机时 ICM 还在忙着处理已经接好的设备。
-6. **发布前对照二进制审计。** 两轮独立审计：逐个核对包装函数的签名与苹果代码一致，把固定偏移换成苹果的访问函数，
-   去掉所有用户可读输出里的内核指针，并让推导出的 Domain UUID 无法反推。
+6. **对照二进制审计。** 0.1.0 之前审计了两轮：逐个核对包装函数的签名与苹果代码一致，把固定偏移换成苹果的访问函数，
+   去掉所有用户可读输出里的内核指针，并让推导出的 Domain UUID 无法反推。发布后又审计了一轮，发现仍有一个寄存器的写会到达硬件，
+   0.2.4 已修复。
 
 技术参考（挂钩表、转译规则、睡眠时序、开机注入链）见 [docs/DESIGN.zh-CN.md](docs/DESIGN.zh-CN.md)。
 
@@ -101,11 +102,22 @@ flowchart LR
 |---|---|
 | 机器 | Intel NUC8i5BEK（Bean Canyon），SMBIOS `Macmini8,1` |
 | 控制器 | Alpine Ridge C 2C / JHL6340（NHI `8086:15d9`） |
-| 系统 | macOS 15.8.3（24H241），IOThunderboltFamily 9.3.3，AppleThunderboltNHI 7.2.81 |
+| 系统 | 0.2.4 用 macOS 26.7.5（25G450），0.1.0 用 15.8.3（24H241）。两者的 IOThunderboltFamily 都是 9.3.3，AppleThunderboltNHI 都是 7.2.81，但二进制不同 |
 | 引导 | OpenCore + Lilu 1.7.2（[示例配置](examples/README.md#简体中文)） |
 | 设备 | 三星 Portable SSD X5（雷电 3） |
 
-0.1.0 在这台机器上验证过：
+在 macOS 26.7.5 上验证过 0.2.4，以及它之前的内部构建 0.2.3（0.2.4 只改了建根交换机的重试时长）：
+
+| 测试 | 构建 | 结果 |
+|---|---|---|
+| 接着 X5 冷启动 | 0.2.3、0.2.4 | 设备列出；第 4 次重试建出根交换机，约在 `DRIVER_READY` 之后 0.8 s |
+| 不接设备开机 | 0.2.3、0.2.4 | `ICM State = ready`，总线正常显示 |
+| 热插入和拔出 | 0.2.3 | 设备正常出现和消失 |
+| 不接设备、接着 X5 各睡眠唤醒 | 0.2.3 | ICM 都正常卸载，唤醒后设备恢复，之后拔出也正常 |
+
+全程 ICM 命令失败 0 次，CRC 错误 0 次。
+
+在 macOS 15.8.3 上验证过的是 0.1.0。**0.2.4 没有在 macOS 15 真机上运行过**，在那里只有[用户态测试](#从源码编译)覆盖：
 
 - 系统信息显示雷电总线（厂商、设备名、UID、固件版本、端口）和接入的设备。
 - 热插拔（包括睡眠醒来后再插拔），每次变化后苹果的 `Generation` 都能归位。
@@ -129,7 +141,7 @@ flowchart LR
 
 - 只支持 Alpine Ridge NHI：`8086:1575`、`1577`、`15bf`、`15d2`、`15d9`。Titan Ridge 的 `DRIVER_READY` 格式不同，
   会被拒绝（插件保持透传）。
-- macOS 14 Sonoma – 15 Sequoia（Darwin 23–24），只测过 15.8.3。其它版本上 Lilu 不会启动插件，除非加 `-tbxbeta`。
+- macOS 14 Sonoma、15 Sequoia 和 26 Tahoe（Darwin 23–25），只测过 15.8.3 和 26.7.5（见[当前状态](#当前状态)）。其它版本上 Lilu 不会启动插件，除非加 `-tbxbeta`。
 - ICM 安全级别 0 或 1（SL1 下自动批准设备）。SL2（secure connect）、SL3 没有实现。
 - 机器上的 PCIe 热插拔要先能通过 ACPI 正常工作，TBICMBridge 不替代它。
 - 没测过：dock、hub、菊花链、接在 Alpine Ridge 主机上的雷电 4 hub、DisplayPort 隧道。串在 dock 后面的设备可能需要把
@@ -144,8 +156,10 @@ flowchart LR
 3. `config.plist` → `Kernel` → `Add` 里，**紧跟在 Lilu 之后**加一项
    （[`examples/Kernel-Add-snippet.plist`](examples/Kernel-Add-snippet.plist)）：
    `BundlePath = TBICMBridge.kext`，`ExecutablePath = Contents/MacOS/TBICMBridge`，`PlistPath = Contents/Info.plist`，
-   `MinKernel = 23.0.0`，`MaxKernel = 24.99.99`，`Enabled = true`。
+   `MinKernel = 23.0.0`，`MaxKernel = 25.99.99`，`Enabled = true`。
 4. 重启，打开系统信息 → 雷雳/USB4。
+
+从 0.1.0 升级：替换 kext，并把 `MaxKernel` 改成 `25.99.99`，否则 OpenCore 在 macOS 26 上不会加载它。
 
 不删 kext 也能关掉它：boot-args 加 `-tbxoff`，或者开机按住 Shift 进安全模式（安全模式下插件不启动）。
 要卸载，删掉 `Kernel → Add` 里那一项和 kext 即可。
@@ -158,7 +172,7 @@ flowchart LR
 | `-tbxdiag` | 关 | 诊断：纯日志钩子、逐个写的日志、IORegistry 里的包轨迹 |
 | `-tbxdbg` | 关 | 每个控制包都打到内核日志（量很大） |
 | `tbxmode=0` | 1 | 0：只计数和记录，不改任何东西，也不握手 |
-| `tbxwr=` | 1 | 0：所有写都进影子；1：放行 EEPROM 位操作寄存器（设备名要靠它）；2：所有写都放行（**仅诊断用**） |
+| `tbxwr=` | 1 | 0：所有写都进影子；1：放行 EEPROM 控制寄存器（设备名要靠它）；2：所有写都放行（**仅诊断用**） |
 | `tbxshadow=` | 0 | 0：只钉住苹果改过的位；1：整个 dword 钉住 |
 | `tbxunpin=` | 32 | 被钉住的 dword 在短时间内被连续读 N 次后交还硬件（0 = 永不） |
 | `tbxhide=` | 自动 | 要报告为"未启用"的主机 PCIe 下行适配器位掩码（`0x80` = 适配器 7） |
@@ -192,6 +206,14 @@ ioreg -l -r -c IOThunderboltController | grep -A60 '"TBICMBridge"'
 并列出所有外部符号。每次 push 由 GitHub Actions 自动编译；推送 `v*` 标签时自动把 zip 附到 Release 上
 （[`.github/workflows/build.yml`](.github/workflows/build.yml)）。
 
+```bash
+./tests/run.sh                                      # 45 项用户态检查，不加载 kext
+python3 tools/check26.py <kext 二进制> <BootKC> <Lilu 二进制>   # 对照内核集合核对符号
+```
+
+测试用真实的转译和 ICM 源码，内核、固件和苹果驱动都是模拟的：它说明插件怎样判断，不说明硬件怎样反应。`check26.py`
+确认插件要找的每个苹果函数在那个 macOS 版本里都存在。三个参数都可以省略，默认值见文件开头。
+
 ## 目录结构
 
 ```
@@ -202,7 +224,9 @@ TBICMBridge/          kext 源码
   tbx.hpp, tbx_protocol.hpp   状态定义和雷电 / ICM 协议定义
   Info.plist
 build.sh              命令行编译（不需要 Xcode 工程）
-tools/                collect.sh（收集报告）、tbxtrace.py（轨迹解码）、kcextract.py / kcinfo.py（内核集合工具）
+tests/                用户态检查（run.sh）
+tools/                collect.sh（收集报告）、tbxtrace.py（轨迹解码）、kcextract.py / kcinfo.py（内核集合工具）、
+                      check26.py（对照某个 macOS 版本核对符号）
 docs/                 DEVELOPMENT（研发过程）、DESIGN（技术参考），中英两版
 examples/             OpenCore 配置片段和测试机的 config.plist（已去掉机器标识）
 ```

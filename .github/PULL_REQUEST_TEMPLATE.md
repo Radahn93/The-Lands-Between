@@ -10,7 +10,7 @@
 
 ## Checklist / 检查项
 
-- [ ] `./build.sh` passes; no unexplained new undefined symbols / 编译通过，没有无故新增的外部符号
+- [ ] `./build.sh` and `./tests/run.sh` pass; no unexplained new undefined symbols / 编译和测试通过，没有无故新增的外部符号
 - [ ] New hooks or calls verified against Apple's binary (signature, return type) / 新的钩子或调用已对照苹果二进制核对签名和返回类型
 - [ ] Tested: cold boot, hot-plug, unplug, sleep / wake, reboot with a device / 已测：冷启动、热插拔、拔出、睡眠唤醒、接着设备重启
 - [ ] No kernel pointers or reversible identifiers published / 没有发布内核指针或可反推的标识

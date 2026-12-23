@@ -8,7 +8,8 @@
 //  Apple keeps believing it is the connection manager; the ICM keeps the real control:
 //    * reads          -> passed to the hardware (allowed in ICM mode, Linux does the same)
 //    * writes         -> never reach the hardware; recorded in a shadow copy and returned
-//                        to Apple on read-back
+//                        to Apple on read-back. Single exception: the EEPROM control register
+//                        (plug-events capability + 4) that Apple bit-bangs to read a DROM
 //    * reset / CM override / prepare-to-sleep requests -> swallowed
 //    * ICM events     -> turned into an IOThunderboltConnectionManager rescan
 //    * ICM commands   -> carried through Apple's own control-path queue (one channel, no races)
@@ -52,7 +53,8 @@ struct Controller;
 struct ConnManager;
 struct Eeprom;
 
-// Function pointer table resolved from IOThunderboltFamily (all names verified in 9.3.3).
+// Function pointer table resolved from IOThunderboltFamily (all names verified in the 9.3.3 of macOS
+// 15.8.3 24H241 and in the 9.3.3 of macOS 26.7.5 25G450: same version number, different binaries).
 struct AppleFns {
 	// IOThunderboltTransmitCommand
 	IOMemoryDescriptor *(*txGetMD)(TxCommand *);
@@ -74,6 +76,8 @@ struct AppleFns {
 	uint64_t (*cmdGetRoute)(ConfigCommand *);
 	int (*cmdSetRoute)(ConfigCommand *, uint64_t);
 	int (*cmdSubmitSync)(ConfigCommand *);
+	uint64_t (*cmdGetTimeout)(ConfigCommand *);        // microseconds per try; optional, both or none
+	int (*cmdSetTimeout)(ConfigCommand *, uint64_t);
 
 	// IOThunderboltConfigReadCommand (used as the carrier for ICM commands)
 	ConfigCommand *(*readWithController)(Controller *);
@@ -128,7 +132,8 @@ struct Originals {
 	mach_vm_address_t wakeScan {0};
 	mach_vm_address_t earlyWakeScan {0};
 	mach_vm_address_t poweredStart {0};
-	mach_vm_address_t lateSleep {0};
+	mach_vm_address_t lateSleep {0};       // lateSleep() up to macOS 15, lateSleep(bool) on macOS 26
+	mach_vm_address_t cmdInit {0};
 	mach_vm_address_t willShutdown {0};
 	mach_vm_address_t createRootSwitch {0};
 	mach_vm_address_t ctrlStart {0};
@@ -138,12 +143,14 @@ struct Originals {
 
 enum class IcmState : uint32_t {
 	Unknown = 0,       // not probed yet
-	NotIcm,            // FW_STS.ICM_EN == 0: controller is not in ICM mode -> pure pass-through
-	NotSupported,      // not an Alpine Ridge NHI
+	NotIcm,            // FW_STS.ICM_EN == 0 and never seen set: not in ICM mode -> pass-through
+	NotSupported,      // not an Alpine Ridge NHI (the only state that is never looked at again)
 	SafeMode,          // ICM firmware in safe mode
 	NoResponse,        // ICM running but DRIVER_READY got no answer (keep protecting ICM)
 	Ready,             // DRIVER_READY acknowledged
 	Unloaded,          // DRV_UNLOADS sent (system sleep / shutdown)
+	Unusable,          // ICM owns the fabric but cannot be driven now (NVM not authenticated, unexpected
+	                   // mode, ICM_EN dropped): writes stay shadowed, looked at again at every scan
 };
 
 enum WritePolicy : uint32_t {
@@ -179,6 +186,8 @@ struct Stats {
 	uint64_t adaptersHidden;      // route-0 adapter-type reads reported inactive (no PCI bridge)
 	uint64_t go2sxDeferred;       // Apple GO2SX requests held until the ICM was unloaded
 	uint64_t rootRetries;         // createRootSwitch retried while the ICM was still busy
+	uint64_t rxCrcErrors;         // read/error responses with a bad CRC, left to Apple untouched
+	uint64_t timeoutsRestored;    // commands created with macOS 26's 50 ms default, set back to 100 ms
 };
 
 struct TraceEntry {
@@ -215,9 +224,13 @@ struct Pending {
 	uint32_t data[64];       // Apple's write payload, wire order
 };
 
+// One per IOThunderboltEEPROM. Apple calls setRouteString() and then setCapabilityOffset() before
+// every DROM read (IOThunderboltSwitch::readEEPROM / checkUIDMatch), so a window may be disarmed
+// (haveCap = false) at any time: the next read arms it again.
 struct EepromWindow {
 	Eeprom  *obj;
 	uint64_t route;
+	uint64_t stamp;          // last setter call, for eviction
 	uint32_t cap;
 	bool     haveRoute, haveCap;
 };
@@ -264,6 +277,12 @@ struct State {
 	IOLock      *icmLock {nullptr};
 	IcmState     icmState {IcmState::Unknown};
 	volatile bool translate {false};    // true while ICM owns the fabric
+	bool         icmSeen {false};       // ICM_EN was read as 1 since boot: never fall back to pass-through
+	// Power transitions. goingDown: the ICM is being unloaded for sleep. shutdown: final, never cleared.
+	// powerEpoch moves at every transition, so a handshake that was overtaken by one knows it.
+	volatile bool goingDown {false};
+	volatile bool shutdown {false};
+	volatile uint32_t powerEpoch {0};
 	uint32_t     fwMode {0xff};
 	uint32_t     fwStsSeen {0};         // last FW_STS / OUTMAIL_CMD read while the NHI was known awake;
 	uint32_t     outmailSeen {0};       // publishing never touches MMIO itself
@@ -328,6 +347,8 @@ void pendingClear();
 void traceAdd(uint8_t flags, uint8_t pdf, uint64_t route, uint32_t addr, uint32_t len);
 void eepromNoteRoute(Eeprom *e, uint64_t route);
 void eepromNoteCap(Eeprom *e, uint32_t cap);
+void eepromDisarm(uint32_t link, uint32_t depth);   // devices at or below this ICM link/depth are gone
+void eepromDisarmAll();
 uint8_t *packetBytes(IOMemoryDescriptor *md);
 
 // tbx_icm.cpp
@@ -342,6 +363,8 @@ void queueIcmEvent(const uint8_t *wire, uint32_t len);
 void scheduleRescan(uint32_t delayMs);
 void scheduleKick(uint32_t delayMs);
 void schedulePublish();
+void keepCommandTimeout(ConfigCommand *cmd);        // right after a command was initialized, still idle
+bool rootRetryAllowed(uint32_t done, uint64_t startAbs);   // createRootSwitch retries: count and time budget
 
 } // namespace tbx
 

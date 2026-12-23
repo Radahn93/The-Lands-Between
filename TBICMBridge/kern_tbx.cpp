@@ -4,6 +4,10 @@
 //
 //  Lilu plugin entry: resolve Apple's IOThunderboltFamily API and route the hook points.
 //
+//  macOS 26 (checked against 26.7.5 25G450): all names below still exist except
+//  IOThunderboltController::lateSleep(), which became lateSleep(bool). AppleThunderboltNHI::
+//  lateSleepInternal() calls it at the same place (always with false), so the hook moves with it.
+//
 //  Hook table (IOThunderboltFamily 9.3.3, macOS 15.8.3 24H241; addresses are the unslid
 //  BootKernelExtensions.kc addresses found with REA/Ghidra, for reference only - everything is
 //  resolved by symbol at run time):
@@ -52,9 +56,11 @@ static KernelPatcher::KextInfo kexts[] {
 static KernelPatcher::KextInfo &kextIOTBF = kexts[0];
 static KernelPatcher::KextInfo &kextNHI = kexts[1];
 
-// Unslid BootKC address of IOThunderboltControlPath::completeCommand on 24H241, used only to
-// turn return addresses in the Log into addresses that match the extracted binaries.
-static constexpr mach_vm_address_t kUnslidCompleteCommand = 0xffffff8002a4a3b6ULL;
+// Unslid BootKC address of IOThunderboltControlPath::completeCommand, used only with -tbxdiag to turn
+// return addresses in the Log into addresses that match the extracted binaries. Exact for these two
+// builds; on any other build the logged caller addresses are off by a constant.
+static constexpr mach_vm_address_t kUnslidCompleteCommand24H241 = 0xffffff8002a4a3b6ULL;
+static constexpr mach_vm_address_t kUnslidCompleteCommand25G450 = 0xffffff8002bd92a6ULL;
 
 // ---------------------------------------------------------------------------------------------
 // Wrappers. They must stay pass-through whenever hooksReady is false.
@@ -124,17 +130,32 @@ static IOReturn wrapLateSleep(Controller *ctrl) {
 	return r;
 }
 
+// macOS 26: same point in the sleep sequence. The flag only reaches the tunnel interface manager.
+static IOReturn wrapLateSleepFlag(Controller *ctrl, bool flag) {
+	IOReturn r = FunctionCast(wrapLateSleepFlag, g.org.lateSleep)(ctrl, flag);
+	if (g.hooksReady)
+		icmBeforeSleep();
+	return r;
+}
+
+// Every control command passes here once, before anybody can submit it (see keepCommandTimeout).
+static bool wrapCmdInit(ConfigCommand *cmd, Controller *ctrl) {
+	bool ok = FunctionCast(wrapCmdInit, g.org.cmdInit)(cmd, ctrl);
+	if (ok && g.hooksReady)
+		keepCommandTimeout(cmd);
+	return ok;
+}
+
 // Root switch at boot (0.1.0-pre.8). With a device attached at power-on the ICM is still enumerating it
 // when it answers DRIVER_READY: on 2026-12-16 Apple's createRootSwitch() read (8 x 100 ms) got no
 // answer, Apple gave up 75 ms before the ICM reported the boot device, and no root switch was ever
-// created. Linux waits up to 5 s for the same read. Give Apple's call up to five more tries.
+// created. Linux waits up to 5 s for the same read. Give Apple's call more tries: at least five, and
+// 2.4 s in all (0.2.4, see rootRetryAllowed()).
 // createRootSwitch() only creates the NHI port on its first call; on failure it leaves the port in
 // place with setBusyState(false), so before a retry we put it back to busy as Apple's first call does,
 // and clear it again if the retry fails too. The port and root switch are read through Apple's own
 // accessors (getNHIPort / getRootSwitch: plain loads of +0x48 / +0x40 in 9.3.3), and the port is
 // checked to really be an IOThunderboltPort, so no field offset is hard-coded here (0.1.0).
-static constexpr uint32_t kRootRetries = 5;
-
 static void *rootRetryPort(ConnManager *cm) {
 	void *port = g.fn.cmGetNHIPort(cm);
 	if (!port || g.fn.cmGetRootSwitch(cm))
@@ -143,6 +164,7 @@ static void *rootRetryPort(ConnManager *cm) {
 }
 
 static IOReturn wrapCreateRootSwitch(ConnManager *cm) {
+	const uint64_t start = mach_absolute_time();
 	IOReturn r = FunctionCast(wrapCreateRootSwitch, g.org.createRootSwitch)(cm);
 	// Only worth retrying when the ICM is alive (DRIVER_READY answered) but still busy; after a
 	// failed handshake or before the post-wake handshake each retry would just burn 800 ms.
@@ -150,13 +172,13 @@ static IOReturn wrapCreateRootSwitch(ConnManager *cm) {
 	    g.icmState != IcmState::Ready)
 		return r;
 	uint32_t tries = 0;
-	for (uint32_t i = 1; i <= kRootRetries && r != kIOReturnSuccess; i++) {
+	while (r != kIOReturnSuccess && !g.goingDown && !g.shutdown && rootRetryAllowed(tries, start)) {
 		void *nhiPort = rootRetryPort(cm);
 		if (!nhiPort)
 			break;
 		g.stats.rootRetries++;
 		tries++;
-		logLine("createRootSwitch -> 0x%x, ICM not answering yet, retry %u/%u", r, i, kRootRetries);
+		logLine("createRootSwitch -> 0x%x, ICM not answering yet, retry %u", r, tries);
 		g.fn.portSetBusy(nhiPort, true);
 		r = FunctionCast(wrapCreateRootSwitch, g.org.createRootSwitch)(cm);
 		if (r != kIOReturnSuccess)
@@ -543,6 +565,15 @@ static bool solveApple(KernelPatcher &patcher, size_t index) {
 	ok &= solve(patcher, index, "__ZN30IOThunderboltConnectionManager11startRescanEv", f.cmStartRescan);
 	ok &= solve(patcher, index, "_IOThunderboltCRC32", f.crc32);
 	ok &= solve(patcher, index, "__ZN23IOThunderboltController10gMetaClassE", f.mcController);
+	// optional: without both, commands keep the timeout this macOS gives them
+	f.cmdGetTimeout = reinterpret_cast<decltype(f.cmdGetTimeout)>(patcher.solveSymbol(index, "__ZN26IOThunderboltConfigCommand10getTimeoutEv"));
+	f.cmdSetTimeout = reinterpret_cast<decltype(f.cmdSetTimeout)>(patcher.solveSymbol(index, "__ZN26IOThunderboltConfigCommand10setTimeoutEy"));
+	patcher.clearError();
+	if (!f.cmdGetTimeout || !f.cmdSetTimeout) {
+		f.cmdGetTimeout = nullptr;
+		f.cmdSetTimeout = nullptr;
+		TBXLOG("command timeout API missing in this IOThunderboltFamily: timeouts left as they are");
+	}
 	// optional: root switch retries need all four, otherwise they stay off
 	f.portSetBusy = reinterpret_cast<decltype(f.portSetBusy)>(patcher.solveSymbol(index, "__ZN17IOThunderboltPort12setBusyStateEb"));
 	f.cmGetNHIPort = reinterpret_cast<decltype(f.cmGetNHIPort)>(patcher.solveSymbol(index, "__ZN30IOThunderboltConnectionManager10getNHIPortEv"));
@@ -619,6 +650,13 @@ static void onIOTBFLoaded(void *, KernelPatcher &patcher, size_t index, mach_vm_
 		return;
 	}
 
+	// lateSleep() (macOS 15 and older) or lateSleep(bool) (macOS 26). Neither: the core hooks fail below
+	// and the plugin stays inactive, because the ICM could not be unloaded before sleep.
+	const bool plainLateSleep = patcher.solveSymbol(index, "__ZN23IOThunderboltController9lateSleepEv") != 0;
+	patcher.clearError();
+	KernelPatcher::RouteRequest lateSleepPlain {"__ZN23IOThunderboltController9lateSleepEv", wrapLateSleep, g.org.lateSleep};
+	KernelPatcher::RouteRequest lateSleepFlag {"__ZN23IOThunderboltController9lateSleepEb", wrapLateSleepFlag, g.org.lateSleep};
+
 	KernelPatcher::RouteRequest core[] {
 		{"__ZN24IOThunderboltControlPath25checkPacketUnderSizeLimitEP26IOThunderboltConfigCommandP28IOThunderboltTransmitCommand",
 			wrapCheckPacket, g.org.checkPacket},
@@ -629,7 +667,7 @@ static void onIOTBFLoaded(void *, KernelPatcher &patcher, size_t index, mach_vm_
 		{"__ZN30IOThunderboltConnectionManager8wakeScanEPv", wrapWakeScan, g.org.wakeScan},
 		{"__ZN30IOThunderboltConnectionManager13earlyWakeScanEPv", wrapEarlyWakeScan, g.org.earlyWakeScan},
 		{"__ZN23IOThunderboltController12poweredStartEv", wrapPoweredStart, g.org.poweredStart},
-		{"__ZN23IOThunderboltController9lateSleepEv", wrapLateSleep, g.org.lateSleep},
+		plainLateSleep ? lateSleepPlain : lateSleepFlag,
 	};
 	if (!patcher.routeMultiple(index, core, arrsize(core), address, size)) {
 		TBXLOG("failed to route core hooks (err %d), staying inactive", static_cast<int>(patcher.getError()));
@@ -643,6 +681,7 @@ static void onIOTBFLoaded(void *, KernelPatcher &patcher, size_t index, mach_vm_
 		{"__ZN19IOThunderboltEEPROM19setCapabilityOffsetEj", wrapEepromSetCap, g.org.eepromSetCap},
 		{"__ZN30IOThunderboltConnectionManager16createRootSwitchEv", wrapCreateRootSwitch, g.org.createRootSwitch},
 		{"__ZN23IOThunderboltController5startEP9IOService", wrapCtrlStart, g.org.ctrlStart},
+		{"__ZN26IOThunderboltConfigCommand18initWithControllerEP23IOThunderboltController", wrapCmdInit, g.org.cmdInit},
 	};
 	for (auto &req : optional) {
 		if (!patcher.routeMultiple(index, &req, 1, address, size)) {
@@ -651,7 +690,8 @@ static void onIOTBFLoaded(void *, KernelPatcher &patcher, size_t index, mach_vm_
 		}
 	}
 	if (g.diag) {
-		g.kcSlide = (uint64_t)g.fn.cpCompleteCommand - kUnslidCompleteCommand;
+		g.kcSlide = (uint64_t)g.fn.cpCompleteCommand -
+		            (getKernelVersion() >= KernelVersion::Tahoe ? kUnslidCompleteCommand25G450 : kUnslidCompleteCommand24H241);
 		logLine("diag: KC slide 0x%llx (caller addresses below are unslid)", (unsigned long long)g.kcSlide);
 		KernelPatcher::RouteRequest diag[] {
 			{"__ZN23IOThunderboltController18incrementScanCountEv", wrapCtrlIncScan, g.org.ctrlIncScan},
@@ -675,7 +715,7 @@ static void onIOTBFLoaded(void *, KernelPatcher &patcher, size_t index, mach_vm_
 	}
 
 	g.hooksReady = true;
-	TBXLOG("hooks installed");
+	TBXLOG("hooks installed (Darwin %d, lateSleep%s)", static_cast<int>(getKernelVersion()), plainLateSleep ? "()" : "(bool)");
 	if (g.mode != 0)
 		scheduleKick(10000);
 }
@@ -736,6 +776,6 @@ PluginConfiguration ADDPR(config) {
 	bootargBeta,
 	arrsize(bootargBeta),
 	KernelVersion::Sonoma,
-	KernelVersion::Sequoia,
+	KernelVersion::Tahoe,
 	pluginStart
 };

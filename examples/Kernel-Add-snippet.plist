@@ -2,7 +2,7 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
   OpenCore config.plist -> Kernel -> Add: put this entry AFTER Lilu.kext.
-  MinKernel/MaxKernel limit it to macOS 14 (Darwin 23) - macOS 15 (Darwin 24).
+  MinKernel/MaxKernel limit it to macOS 14 (Darwin 23), 15 (Darwin 24) and 26 (Darwin 25).
 -->
 <plist version="1.0">
 <array>
@@ -18,7 +18,7 @@
 		<key>ExecutablePath</key>
 		<string>Contents/MacOS/TBICMBridge</string>
 		<key>MaxKernel</key>
-		<string>24.99.99</string>
+		<string>25.99.99</string>
 		<key>MinKernel</key>
 		<string>23.0.0</string>
 		<key>PlistPath</key>

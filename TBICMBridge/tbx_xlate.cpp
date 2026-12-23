@@ -234,17 +234,30 @@ static void pendingDropInflight(uint64_t route) {
 // ---------------------------------------------------------------------------------------------
 // EEPROM bit-bang window (IOThunderboltEEPROM::setRouteString / setCapabilityOffset)
 // Linux reads device DROMs the same way in ICM mode, so these writes are harmless to ICM.
+//
+// The capability is VSC 1, "plug events", and holds more than the EEPROM: +1 is the plug-event mask
+// that IOThunderboltSwitchType{2,3,4}::enablePlugEvents() writes on every scan and before sleep.
+// Up to 0.1.0 the whole range [cap, cap + 8) passed, so that write reached the hardware although
+// Linux never touches the register in ICM mode (tb_plug_events_active() returns at once). Apple's
+// IOThunderboltEEPROM only ever writes one dword at +4, so exactly that passes now.
 // ---------------------------------------------------------------------------------------------
 
+static constexpr uint32_t kEepromCtl = 4;
+
+static inline int windowRank(const EepromWindow &w) { return !w.obj ? 0 : !w.haveCap ? 1 : 2; }
+
+// caller holds g.lock. Own slot, else an empty one, else the oldest disarmed one, else the oldest.
 static EepromWindow *eepromSlot(Eeprom *e) {
-	EepromWindow *freeSlot = nullptr;
+	EepromWindow *best = &g.eeprom[0];
 	for (size_t i = 0; i < kMaxEeprom; i++) {
-		if (g.eeprom[i].obj == e)
-			return &g.eeprom[i];
-		if (!g.eeprom[i].obj && !freeSlot)
-			freeSlot = &g.eeprom[i];
+		EepromWindow *w = &g.eeprom[i];
+		if (w->obj == e)
+			return w;
+		int rw = windowRank(*w), rb = windowRank(*best);
+		if (rw < rb || (rw == rb && w->stamp < best->stamp))
+			best = w;
 	}
-	return freeSlot ? freeSlot : &g.eeprom[0];
+	return best;
 }
 
 void eepromNoteRoute(Eeprom *e, uint64_t route) {
@@ -255,6 +268,8 @@ void eepromNoteRoute(Eeprom *e, uint64_t route) {
 	w->obj = e;
 	w->route = route & kRouteMask;
 	w->haveRoute = true;
+	w->haveCap = false;            // the old cap belonged to whatever this object read before
+	w->stamp = mach_absolute_time();
 	IOSimpleLockUnlock(g.lock);
 	TBXDBG("eeprom route 0x%llx", route);
 }
@@ -267,23 +282,57 @@ void eepromNoteCap(Eeprom *e, uint32_t cap) {
 	w->obj = e;
 	w->cap = cap;
 	w->haveCap = true;
+	w->stamp = mach_absolute_time();
 	IOSimpleLockUnlock(g.lock);
 	TBXDBG("eeprom cap 0x%x", cap);
 }
 
-// The EEPROM access registers live in router (switch) space at the cap IOThunderboltEEPROM was
+static uint32_t routeDepth(uint64_t route) {
+	uint32_t d = 0;
+	for (; route; route >>= 8)
+		d++;
+	return d;
+}
+
+// A device left (ICM event, called from the RX path so that it is ordered before anything a
+// replacement on the same route can do). Host lanes 1/2 are one connector, 3/4 the other, and ICM links
+// are numbered like the lanes (Linux phy_port_from_route(); seen here: link 1 depth 1 = route 1).
+// Unknown link or depth: every device window goes.
+void eepromDisarm(uint32_t link, uint32_t depth) {
+	if (!g.lock) return;
+	IOSimpleLockLock(g.lock);
+	for (size_t i = 0; i < kMaxEeprom; i++) {
+		EepromWindow &w = g.eeprom[i];
+		if (!w.obj || !w.route)
+			continue;
+		uint32_t hostPort = w.route & 0x3f;
+		if (link && depth && hostPort &&
+		    (routeDepth(w.route) < depth || (hostPort - 1) / 2 != (link - 1) / 2))
+			continue;
+		w.haveCap = false;
+	}
+	IOSimpleLockUnlock(g.lock);
+}
+
+void eepromDisarmAll() {
+	if (!g.lock) return;
+	IOSimpleLockLock(g.lock);
+	for (size_t i = 0; i < kMaxEeprom; i++)
+		g.eeprom[i].haveCap = false;
+	IOSimpleLockUnlock(g.lock);
+}
+
+// The EEPROM control register lives in router (switch) space at the cap IOThunderboltEEPROM was
 // given. 0.1.0-pre.4 and earlier did not check the space, so a port-space write at the same offsets
 // on that route would have reached the hardware too.
 static bool inEepromWindow(uint64_t route, const Addr &a) {
-	if (a.space != CFG_SWITCH)
+	if (a.space != CFG_SWITCH || a.length != 1)
 		return false;
-	uint32_t len = a.length ? a.length : 1;
 	bool ok = false;
 	IOSimpleLockLock(g.lock);
 	for (size_t i = 0; i < kMaxEeprom; i++) {
 		const EepromWindow &w = g.eeprom[i];
-		if (w.obj && w.haveRoute && w.haveCap && w.route == route &&
-		    a.offset >= w.cap && a.offset + len <= w.cap + 8) {
+		if (w.obj && w.haveRoute && w.haveCap && w.route == route && a.offset == w.cap + kEepromCtl) {
 			ok = true;
 			break;
 		}
@@ -617,6 +666,12 @@ static bool hideAdapter(uint64_t route, uint32_t addr, uint8_t *buf, uint32_t le
 	return true;
 }
 
+// Same check as IOThunderboltConfigCommand::processResponse(): last dword against the rest.
+static bool rxCrcOk(const uint8_t *buf, uint32_t len) {
+	uint32_t body = (len & ~3U) - 4;
+	return rdBE(buf + body) == g.fn.crc32(buf, body);
+}
+
 bool onReceive(ControlPath *cp, RxCommand *rx) {
 	if (!g.cp)
 		g.cp = cp;
@@ -634,7 +689,11 @@ bool onReceive(ControlPath *cp, RxCommand *rx) {
 		traceAdd(TrRx | TrIcm | TrConsumed, pdf, 0, rdBE(buf), len);
 		// Exactly one side may finish the carrier: this response, or icmRequest() after Apple's
 		// submitSynchronous() gave up. Claim it atomically, and only while it is the frame on the wire.
-		if (g.carrier && g.inflight == g.carrier && __atomic_exchange_n(&g.carrierInFlight, false, __ATOMIC_ACQ_REL)) {
+		// The command code is compared first (Linux icm_match() does the same): a late answer to an
+		// earlier command must not use up the carrier of the current one.
+		uint8_t code = (uint8_t)rdBE(buf);
+		if (len >= sizeof(IcmHdr) + 4 && code == g.icmReq[0] && g.carrier && g.inflight == g.carrier &&
+		    __atomic_exchange_n(&g.carrierInFlight, false, __ATOMIC_ACQ_REL)) {
 			uint32_t n = (len - 4) & ~3U;           // strip CRC
 			for (uint32_t i = 0; i < n; i += 4)
 				wrRaw(g.icmResp + i, rdBE(buf + i));
@@ -643,6 +702,7 @@ bool onReceive(ControlPath *cp, RxCommand *rx) {
 			g.fn.cpCompleteCommand(cp, g.carrier, kIOReturnSuccess);
 		} else {
 			g.stats.icmStrayResponses++;
+			logLine("stray ICM response 0x%02x (%u bytes)", code, len);
 		}
 		return true;
 	}
@@ -660,6 +720,17 @@ bool onReceive(ControlPath *cp, RxCommand *rx) {
 
 	uint64_t route = pktRoute(buf);
 	uint32_t addr = rdBE(buf + 8);
+
+	// A damaged response must neither complete a converted write nor be re-sealed with a good CRC by
+	// the overlay. Leave it to Apple: its own check rejects it and the request times out and is retried.
+	// ICM frames are not checked, as in Linux (tb_ctl_rx_callback).
+	if ((pdf == PDF_READ || pdf == PDF_ERROR) && !rxCrcOk(buf, len)) {
+		if (g.stats.rxCrcErrors++ < 16)
+			logLine("bad CRC on pdf %u route 0x%llx addr %08x (%u bytes), left to Apple", pdf,
+			        (unsigned long long)route, addr, len);
+		traceAdd(TrRx, pdf, route, addr, len);
+		return false;
+	}
 
 	if (pdf == PDF_READ) {
 		Pending p;

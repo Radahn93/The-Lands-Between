@@ -22,7 +22,7 @@ They are for orientation only; the driver resolves everything by symbol name.
 7. [Design decisions and trade-offs](#7-design-decisions-and-trade-offs)
 8. [Hypotheses before the first boot](#8-hypotheses-before-the-first-boot)
 9. [Test rounds on hardware](#9-test-rounds-on-hardware)
-10. [Audits before release](#10-audits-before-release)
+10. [Audits](#10-audits)
 11. [How results were verified](#11-how-results-were-verified)
 12. [Lessons learned](#12-lessons-learned)
 13. [Open questions](#13-open-questions)
@@ -192,7 +192,7 @@ devices that were already connected at boot.
 | Plug notifications | queue ICM events, call `startRescan()` 250 ms later from a thread | `fakePlugEvent` panics; synthesising PDF 5 needs a route lookup and triggers Apple's notify-ack |
 | Device approval | approve automatically only in SL1 and only if not yet approved | without it, devices plugged in SL1 would wait for approval after `DRIVER_READY` |
 | Port reset at start-up | **not done** | would disconnect devices attached at boot |
-| EEPROM writes | let the bit-bang window (route + capability, 8 dwords, switch space) through | shadowing them hides device DROMs, so System Information shows no device names; Linux reads DROMs the same way |
+| EEPROM writes | let the EEPROM control register (route, capability + 4, one dword, switch space) through; up to 0.1.0 it was 8 dwords, see [§10](#10-audits) | shadowing them hides device DROMs, so System Information shows no device names; Linux reads DROMs the same way |
 | Sleep | unload the ICM after Apple's controller `lateSleep`, redo the handshake before `earlyWakeScan` / `wakeScan`, clear the shadow | keeps the ICM in the "no driver" state during sleep, which is the state that already worked |
 | Titan Ridge | refused (Alpine Ridge allow-list) | different `DRIVER_READY` response layout |
 | Late hook installation | if no scan has passed through after 10 s, handshake and rescan ourselves (up to 3 times) | otherwise a Lilu hook installed after Apple's first scan would leave the root switch missing for good |
@@ -226,6 +226,12 @@ and captured with `tools/collect.sh`.
 | 8 | pre.7 | rebooting with the device attached: no root switch; Domain UUID differs every boot | ICM still enumerating at power-on; Apple generates a random UUID when firmware provides none | pre.8: root switch retries; derived Domain UUID |
 | 9 | pre.8 | reboot with the device: root switch after 2 retries, device listed; unplug normal | – | – |
 | 10 | 0.1.0 | boot, reboot, hot-plug, reboot with the device (2 retries, as before), sleep / wake with the device; Domain UUID identical across boots | – | release |
+| 11 | 0.2.3 | first run on macOS 26.7.5: handshake, bus, hot-plug, unplug, sleep / wake without a device and with the X5 all normal; no ICM command failures, no CRC errors | – | – |
+| 12 | 0.2.3 | cold boot on 26.7.5 with the device attached: root switch only on the 4th of 5 retries | the connection manager's own read command still waits 50 ms per try (see 9.5) | 0.2.4: retry by time |
+| 13 | 0.2.4 | the same cold boot: 4th retry again, now with 2.4 s to spend; device listed at 40 Gb/s; a boot without a device is normal too | – | release |
+
+Rounds 1–10 ran on macOS 15.8.3, rounds 11–13 on macOS 26.7.5. 0.2.2 (the audit fixes alone) and 0.2.3 are internal
+builds; 0.2.2 was never booted by itself, so its fixes had their first hardware test in round 11.
 
 ### 9.1 What the shadow actually caught (round 5)
 
@@ -275,7 +281,25 @@ hardware, exactly as intended.
 - Domain UUID: `IOThunderboltLocalNode` inherits `ThunderboltUUID` from the registry or generates a random
   one. TBICMBridge now sets a machine-derived value on the NHI when none exists.
 
-## 10. Audits before release
+### 9.5 macOS 26 (rounds 11–13)
+
+macOS 26.7.5 ships IOThunderboltFamily 9.3.3 and AppleThunderboltNHI 7.2.81, the same version numbers as 15.8.3, but
+different binaries. Comparing the two showed:
+
+- `IOThunderboltController::lateSleep()` became `lateSleep(bool)`. `AppleThunderboltNHI::lateSleepInternal()`
+  still calls it at the same point, always with false. Without the new form the core hooks fail and the plugin stays inactive.
+- The default command timeout went from 100 ms to 50 ms per try, so one command (four tries) waits 200 ms
+  instead of 400 ms. TBICMBridge sets it back right after a command is initialised.
+- Error responses are matched to their route more strictly. Nothing to change.
+- The other functions the plugin needs exist under the same names; the logic for sending, receiving, CRC,
+  EEPROM access, the GO2SX order and PCIe adapter matching is unchanged.
+
+Round 12 showed a gap in the timeout fix. `createResources()` builds the connection manager's read command
+before `poweredStart`, when it is not yet known that the ICM is running, so that command keeps its 50 ms. It is
+the very command that reads the root router. Five retries were then worth about 1.2 s instead of 2.4 s, and
+the root switch appeared 805 ms after `DRIVER_READY`. Retrying by time gives macOS 26 the same margin as macOS 15.
+
+## 10. Audits
 
 **Audit 1 (pre.9)**: every source file re-read line by line. No crash or hardware write leak was found;
 seven issues were fixed (late ICM response racing a timed-out carrier, retries while the ICM is dead,
@@ -299,6 +323,22 @@ default so a normal user gets only counters and the lifecycle log.
 - Concurrency: one probe path took no lock; it now uses the handshake lock.
 - Escape hatch: the plugin no longer starts in Safe Mode.
 
+**Audit 3 (after 0.1.0, fixed in 0.2.4)**: a fresh review of the code against Apple's binary and Linux.
+
+- **A write leak.** The EEPROM window covered 8 registers, although Apple's EEPROM code only ever writes one
+  of them (capability + 4). Its neighbour, capability + 1, is the plug-event mask, and `enablePlugEvents()`
+  writes it. In two pairs of captures without a device, `Writes Passed` rose from 1906 to 1908 over one sleep / wake cycle: off
+  before sleep, on after wake. Passed writes were counted but not logged, so nobody had noticed. Linux does not touch
+  this register in ICM mode.
+- **Hot-plug did not depend on that leak.** Unplug events also arrived in a capture where no write had reached
+  the hardware, because the ICM detects plugging by itself. After the fix, hot-plug and unplug were
+  confirmed on hardware in round 11.
+- Six more findings: windows that outlived their device, responses used without a CRC check, passing
+  conditions remembered for good, ICM responses accepted before their command code was compared, work still
+  running after shutdown, and a possible hang when sleep meets a handshake.
+- The findings became checks in `tests/`. The same set passes 13 of 37 on 0.1.0 (the 13 that describe existing
+  behaviour) and 37 of 37 with the fixes; the macOS 26 work added 8 more.
+
 ## 11. How results were verified
 
 - **Counters must agree.** TBICMBridge's TX / RX counts were compared with the HAL's own statistics
@@ -307,7 +347,7 @@ default so a normal user gets only counters and the lifecycle log.
   Information output, `lateSleep took … ms` in the system log.
 - **Symbols.** Every build lists its undefined symbols; each was matched against the exports of the
   kernel, Lilu and IOPCIFamily. 0.1.0 uses exactly the same 338 external symbols as the
-  hardware-tested pre.8.
+  hardware-tested pre.8; 0.2.4 adds two (`IOLockTryLock`, `version_major`).
 - **Reproducible builds.** Two builds of the same source differ only in the linker-generated
   `LC_UUID`.
 - **Version rules.** `build.sh` fails if `OSBundleCompatibleVersion` exceeds `CFBundleVersion`, the
@@ -324,6 +364,8 @@ default so a normal user gets only counters and the lifecycle log.
 - Review the packaging (Info.plist) as carefully as the code.
 - Prefer exported accessors over field offsets, even when the offsets are verified for one version.
 - Anything derived from hardware identifiers and shown to the user must not be reversible.
+- Log what is let through, not only what is blocked: an exception that is only counted hides its own mistakes.
+- The same version number does not mean the same binary. Compare the code on every macOS release.
 
 ## 13. Open questions
 

@@ -15,7 +15,7 @@ cd "$(dirname "$0")"
 
 PRODUCT=TBICMBridge
 BUNDLE_ID=org.tbx.TBICMBridge
-VERSION=0.1.0
+VERSION=0.2.4
 LILU_TAG=${LILU_TAG:-1.7.2}
 CONFIG=${1:-release}
 

@@ -9,7 +9,8 @@ security reports are taken seriously.
 
 | Version | Supported |
 |---|---|
-| 0.1.x | yes |
+| 0.2.x | yes |
+| 0.1.0 | no, please update to 0.2.4 |
 | 0.1.0-pre.* | no (internal test builds) |
 
 ## What counts as a security issue
@@ -26,7 +27,7 @@ Please **do not open a public issue**. Use GitHub's private vulnerability report
 (*Security* tab → *Report a vulnerability*) and include the macOS build, TBICMBridge version, steps
 to reproduce and, if possible, a panic log. Remove serial numbers and other identifiers first.
 
-You should receive an answer within 14 days. A fix is released as a new 0.1.x version and credited in
+You should receive an answer within 14 days. A fix is released as a new 0.2.x version and credited in
 the CHANGELOG unless you prefer otherwise.
 
 ---
@@ -39,7 +40,8 @@ The Lands Between 提供的 TBICMBridge 是一个运行在 macOS 内核里的扩
 
 | 版本 | 是否支持 |
 |---|---|
-| 0.1.x | 是 |
+| 0.2.x | 是 |
+| 0.1.0 | 否，请升级到 0.2.4 |
 | 0.1.0-pre.* | 否（内部测试构建） |
 
 ### 哪些算安全问题
@@ -54,4 +56,4 @@ The Lands Between 提供的 TBICMBridge 是一个运行在 macOS 内核里的扩
 请**不要发公开 issue**。使用 GitHub 的私密漏洞报告（*Security* 页 → *Report a vulnerability*），写明 macOS 版本号、TBICMBridge 版本、
 复现步骤，可能的话附上 panic 日志。提交前请删掉序列号等标识。
 
-一般会在 14 天内回复。修复会作为新的 0.1.x 版本发布，并在更新日志中致谢（除非你不希望署名）。
+一般会在 14 天内回复。修复会作为新的 0.2.x 版本发布，并在更新日志中致谢（除非你不希望署名）。

@@ -43,6 +43,8 @@ Rules that keep a kernel extension safe:
 
 ## Testing a change
 
+`./tests/run.sh` must pass. If you change what the plugin decides, add a check to `tests/tests.cpp`.
+
 Run at least this matrix on real hardware and attach the `collect.sh` output of each step:
 
 | Step | Expected |
@@ -58,7 +60,7 @@ Run at least this matrix on real hardware and attach the `collect.sh` output of 
 - One topic per pull request; explain the observation that motivated it.
 - Update `CHANGELOG.md` and `CHANGELOG.zh-CN.md` under an *Unreleased* heading.
 - Update the English and Chinese documentation together.
-- `./build.sh` must pass, and the list of undefined symbols should not grow without a reason.
+- `./build.sh` and `./tests/run.sh` must pass, and the list of undefined symbols should not grow without a reason.
 - By contributing you agree that your contribution is licensed under the project's
   [BSD 3-Clause License](LICENSE).
 
@@ -96,6 +98,8 @@ Run at least this matrix on real hardware and attach the `collect.sh` output of 
 
 ### 测试改动
 
+`./tests/run.sh` 必须通过。如果改动影响插件的判断，请在 `tests/tests.cpp` 里加一项检查。
+
 至少在真机上跑完下面这些，并附上每一步的 `collect.sh` 输出：
 
 | 步骤 | 预期 |
@@ -111,5 +115,5 @@ Run at least this matrix on real hardware and attach the `collect.sh` output of 
 - 一个 PR 只做一件事，说明促成它的观察。
 - 在 `CHANGELOG.md` 和 `CHANGELOG.zh-CN.md` 的 *Unreleased* 下记录改动。
 - 中英文文档一起更新。
-- `./build.sh` 必须通过，外部符号列表不要无故增加。
+- `./build.sh` 和 `./tests/run.sh` 必须通过，外部符号列表不要无故增加。
 - 提交贡献即表示你同意按本项目的 [BSD 3-Clause 许可](LICENSE) 授权你的贡献。

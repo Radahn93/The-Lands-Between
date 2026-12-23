@@ -2,7 +2,7 @@
 
 [English](DESIGN.md) | 简体中文
 
-0.1.0 版的技术参考：挂了哪些函数，每类包怎样转译，开机、热插拔、睡眠和关机按什么顺序进行。为什么最后是这个样子，见
+0.2.4 版的技术参考：挂了哪些函数，每类包怎样转译，开机、热插拔、睡眠和关机按什么顺序进行。为什么最后是这个样子，见
 [DEVELOPMENT.zh-CN.md](DEVELOPMENT.zh-CN.md)。
 
 ## 1. 架构
@@ -35,16 +35,18 @@ Lilu 报告 kext 加载后，所有函数按符号名解析。核心钩子有一
 | IOThunderboltFamily | `IOThunderboltControlPath::rxCommandCallback` | 核心 | 接收咽喉：叠加影子、完成命令、吞包 |
 | IOThunderboltFamily | `IOThunderboltConnectionManager::scan / rescan / wakeScan / earlyWakeScan` | 核心 | 确保苹果扫描前已完成 ICM 握手 |
 | IOThunderboltFamily | `IOThunderboltController::poweredStart` | 核心 | 映射 NHI，探测 ICM |
-| IOThunderboltFamily | `IOThunderboltController::lateSleep` | 核心 | 苹果控制器的睡眠流量结束后卸载 ICM |
+| IOThunderboltFamily | `IOThunderboltController::lateSleep()`，macOS 26 上是 `lateSleep(bool)` | 核心 | 苹果控制器的睡眠流量结束后卸载 ICM |
 | IOThunderboltFamily | `IOThunderboltController::systemWillShutdown` | 可选 | 关机、重启前发 `DRV_UNLOADS` |
 | IOThunderboltFamily | `IOThunderboltEEPROM::setRouteString / setCapabilityOffset` | 可选 | 记录 DROM 位操作窗口 |
 | IOThunderboltFamily | `IOThunderboltConnectionManager::createRootSwitch` | 可选 | ICM 还在枚举时重试 |
 | IOThunderboltFamily | `IOThunderboltController::start` | 可选 | 提供固定的 Domain UUID |
+| IOThunderboltFamily | `IOThunderboltConfigCommand::initWithController` | 可选 | 在 macOS 26 上保持 100 ms 的命令超时 |
 | AppleThunderboltNHI | `AppleThunderboltNHIType3::lateSleep / signalGo2Sx / waitForOk2Go2Sx` | 全装或全不装 | ICM 卸载前压住 GO2SX |
 | 两者 | 扫描计数、`Controller::sleep`、NHI / HAL 睡眠各步 | 仅 `-tbxdiag` | 只记录，不改行为 |
 
 只调用、不挂钩的苹果函数包括 `IOThunderboltControlPath::completeCommand`、收发命令的访问函数、`IOThunderboltConfigReadCommand`
-的构造和 `submitSynchronous()`、`IOThunderboltConnectionManager::startRescan()`、`getNHIPort()`、`getRootSwitch()` 和
+的构造和 `submitSynchronous()`、`IOThunderboltConfigCommand::getTimeout()` / `setTimeout()`、
+`IOThunderboltConnectionManager::startRescan()`、`getNHIPort()`、`getRootSwitch()` 和
 `IOThunderboltPort::setBusyState()`。
 
 ## 3. 转译规则
@@ -52,6 +54,9 @@ Lilu 报告 kext 加载后，所有函数按符号名解析。核心钩子有一
 ### 读
 原样发给硬件。回包回来时，范围内被影子化的 dword 会被覆盖，并重算 CRC。switch 空间的影子一律以 port 0 为键；
 port 和 hop 空间的回包只有与在途请求对得上才覆盖（否则计入 `Reads Unattributed`）。
+
+读回包和错误回包先校验 CRC。坏包原样交给苹果（计入 `RX CRC Errors`），由苹果拒收并重试；它既不会完成一次写，也不会因为叠加影子而得到正确的 CRC。
+ICM 帧不校验，与 Linux 一致。
 
 ### 写
 改写成同 route、同空间、同端口、同偏移、同长度的读（最多 60 dword）。读回包命中 pending 的写时：
@@ -68,8 +73,10 @@ port 和 hop 空间的回包只有与在途请求对得上才覆盖（否则计�
 这个 dword 交还硬件。
 
 ### 例外
-- **EEPROM 窗口。** `IOThunderboltEEPROM` 在路由器能力偏移处位操作 8 个 dword 来读设备 DROM。这些 switch 空间的写默认放行
-  （`tbxwr=1`），与 Linux 在 ICM 模式下一样；否则系统信息里没有设备名。
+- **EEPROM 窗口。** `IOThunderboltEEPROM` 靠位操作一个寄存器来读设备 DROM，也就是能力偏移 + 4 处的 EEPROM 控制寄存器。
+  默认只放行 switch 空间里对它的单 dword 写（`tbxwr=1`），与 Linux 在 ICM 模式下一样；否则系统信息里没有设备名。
+  旁边的插拔事件掩码（能力偏移 + 1）和其他寄存器一样进影子，Linux 在 ICM 模式下也不碰它。设备断开、进入睡眠、
+  苹果的 EEPROM 对象换到别的 route 时，窗口都会关闭；苹果每次读 DROM 前都会重新设置 route 和能力偏移。
 - **隐藏主机适配器。** 启动时列出控制器上行桥后面的 PCI 设备。热插拔桥不存在的主机 PCIe 下行适配器（单口 JHL6340 上的适配器 7），
   在苹果读适配器类型时报告为未使用，苹果的 PCIe 上行适配器就不会等它。可用 `tbxhide=` 手动指定。
 
@@ -85,7 +92,8 @@ Reset、CM override、prepare-to-sleep 改写成 route 0 的 1-dword 读，读�
 ## 4. ICM 通道与握手
 
 ICM 命令不单独开环。一次性分配一个苹果的 `IOThunderboltConfigReadCommand` 作载体，用 `submitSynchronous()` 发出。发送钩子把帧换成
-`ICM_CMD`（PDF 11）；`ICM_RESP`（PDF 12）回来时接收钩子完成载体，并用原子操作认领，超时之后迟到的回包只计为 stray，不会重复完成。
+`ICM_CMD`（PDF 11）；`ICM_RESP`（PDF 12）回来时接收钩子完成载体。回包的命令码必须与当前请求一致，并用原子操作认领载体；
+迟到的回包只计为 stray，不会完成错误的命令，也不会重复完成。
 
 握手（照 Linux `icm_ar_*`，在苹果第一次扫描前和每次唤醒后执行）：
 
@@ -97,20 +105,29 @@ ICM 命令不单独开环。一次性分配一个苹果的 `IOThunderboltConfigR
 
 Linux 在这里还会复位两个物理口，TBICMBridge 刻意不做。
 
+只有"不是 Alpine Ridge NHI"是最终结论。其余情况都在下次扫描时重新读取：NHI 读到全 1、`ICM_EN` 未置位、NVM 3 s 内没有完成认证、
+opmode 不符（后两种的状态是 `unusable`）。如果见过 ICM 在运行、之后 `ICM_EN` 消失，状态同样是 `unusable`，苹果的写仍进影子。
+
+### 命令超时
+macOS 15 给控制命令每次 100 ms，macOS 26 只给 50 ms。加上 3 次重试，一条命令从等 400 ms 变成等 200 ms，而这里的所有行为都是按较长的时间测出来的。
+ICM 掌控期间，超时低于 100 ms 的新命令会恢复成 100 ms（计入 `Command Timeouts Restored`）。苹果单独指定的超时在这之后才设置，不受影响。
+连接管理器自己的读命令在探测到 ICM 之前就创建了，仍是 50 ms，由第 7 节的重试规则补上。
+
 ## 5. 事件
 
-- **设备接入。** SL1 下若设备尚未批准，发 `ICM_APPROVE_DEVICE`（`-tbxnoapprove` 跳过）。然后由工作线程在 250 ms 后调 `startRescan()`。
-- **设备断开。** 清掉所有非根 route 的影子，再 rescan。
+- **设备接入。** SL1 下若设备尚未批准、且 ICM 已就绪，发 `ICM_APPROVE_DEVICE`（`-tbxnoapprove` 跳过）。然后由工作线程在 250 ms 后调 `startRescan()`。
+- **设备断开。** 事件一到就关闭该设备及其下游的 EEPROM 窗口，然后清掉所有非根 route 的影子，再 rescan。
 - 事件环可存 8 个事件，满了丢最旧的。
 
 ## 6. 睡眠、唤醒与关机
 
 1. 苹果控制器的 `lateSleep` 照常发睡眠流量（照常影子化并得到应答）。
 2. `AppleThunderboltNHIType3::lateSleep` 调 `signalGo2Sx()`。ICM 处于加载状态时，TBICMBridge 先压住它（`GO2SX Deferred`）。
-3. 控制器 `lateSleep` 之后，TBICMBridge 发 mailbox `SAVE_DEVS` 和 `DRV_UNLOADS`，清空影子表。ICM 回到"没有驱动"的状态。
+3. 控制器 `lateSleep` 之后，TBICMBridge 发 mailbox `SAVE_DEVS` 和 `DRV_UNLOADS`，清空影子表、EEPROM 窗口和还没处理的 ICM 事件。ICM 回到"没有驱动"的状态。
+   此时苹果持有控制器的门锁，而进行中的握手要拿到这把锁才能结束，所以 TBICMBridge 最多等它 0.6 s，唤醒后再重新握手。
 4. 被压住的 GO2SX 在苹果 `waitForOk2Go2Sx()` 之前发出；如果苹果跳过了等待，就在 `lateSleep` 返回时补发。
 5. 唤醒时 `earlyWakeScan` / `wakeScan` 发现 ICM 已卸载，先重新握手。
-6. 关机、重启时 `systemWillShutdown` 发 `DRV_UNLOADS`。
+6. 关机、重启时 `systemWillShutdown` 发 `DRV_UNLOADS`。此后不再握手、发 ICM 命令或 rescan。
 
 `-tbxnodefer` 恢复苹果原来的顺序（先 GO2SX）。
 
@@ -118,7 +135,8 @@ Linux 在这里还会复位两个物理口，TBICMBridge 刻意不做。
 
 ### 根交换机重试
 开机时接着设备，ICM 会应答 `DRIVER_READY`，但还在枚举设备，苹果第一次 `createRootSwitch()` 的读可能没有应答。ICM 活着而这次调用失败时，
-TBICMBridge 最多重试 5 次。每次重试前，把 NHI 端口（由 `getNHIPort()` 取得，并确认是 `IOThunderboltPort`）设回 busy，和苹果第一次调用一样；
+TBICMBridge 至少重试 5 次，直到距第一次调用满 2.4 s，最多 16 次。一次调用在 macOS 15 上约 400 ms，在 macOS 26 上约 200 ms；
+ICM 约需要 0.8 s。每次重试前，把 NHI 端口（由 `getNHIPort()` 取得，并确认是 `IOThunderboltPort`）设回 busy，和苹果第一次调用一样；
 重试仍失败就设回空闲。`getRootSwitch()` 一返回交换机就停止重试。
 
 ### Domain UUID
@@ -134,7 +152,8 @@ TBICMBridge 最多重试 5 次。每次重试前，把 NHI 端口（由 `getNHIP
 
 - 一律按符号名解析；转译路径不用结构体偏移。
 - 核心符号缺失、内存分配失败或挂钩失败：记一行日志，保持不启用。
-- NHI 不是 Alpine Ridge、ICM 未启用或不在 CM 模式：不握手。只要 `ICM_EN` 置位就保持转译，苹果的写永远不会到达 ICM 管理的路由器。
+- NHI 不是 Alpine Ridge、ICM 未启用或不在 CM 模式：不握手。只要 `ICM_EN` 置位，或本次开机见过它置位，就保持转译。
+  除了 EEPROM 控制寄存器（第 3 节），苹果的写不会到达 ICM 管理的路由器。
 - ICM 卸载期间不访问 MMIO；读到全 1 说明控制器已断电，不改变任何状态。
 - 影子表、pending 和轨迹由自旋锁保护；mailbox、`IOSleep` 和 `submitSynchronous()` 只在 thread call 或苹果的扫描线程里调用。
 - 不发布内核指针。内核 slide 只在 `-tbxdiag` 时发布。
@@ -144,7 +163,7 @@ TBICMBridge 最多重试 5 次。每次重试前，把 NHI 端口（由 `getNHIP
 
 | 步骤 | 发生在哪里 | 做了什么 |
 |---|---|---|
-| 1 | OpenCore | 按 `Kernel → Add` 的顺序把 Lilu 和 TBICMBridge 追加进内存中的内核集合；`MinKernel` / `MaxKernel` 限定 Darwin 23–24 |
+| 1 | OpenCore | 按 `Kernel → Add` 的顺序把 Lilu 和 TBICMBridge 追加进内存中的内核集合；`MinKernel` / `MaxKernel` 限定 Darwin 23–25 |
 | 2 | 加载 kext | `OSBundleRequired = Root`，依赖 Lilu，匹配 `IOResources`：在第一轮匹配中加载，排在 Lilu 之后 |
 | 3 | `TBICMBridge_kern_start` | Lilu `requestAccess()`、`shouldLoad()`（检查 `-tbxoff`、内核版本、安全模式），登记 IOThunderboltFamily 和 AppleThunderboltNHI；此时还不打补丁 |
 | 4 | 控制台启动 | Lilu 关闭登记；再晚的插件会得到 `TooLate` |
@@ -155,8 +174,8 @@ TBICMBridge 最多重试 5 次。每次重试前，把 NHI 端口（由 `getNHIP
 | 9 | 常驻 | 插件自己的 IOService 一直驻留，被挂钩的代码不会被卸载 |
 
 日志的预期顺序（`log show --last boot --predicate 'eventMessage CONTAINS "TBICMBridge"'`）：
-`TBICMBridge starting` → `IOThunderboltFamily loaded` → `hooks installed` → `IOThunderboltController found`
-→ `ICM firmware is running` → `[scan] ICM ready`。
+`TBICMBridge starting` → `IOThunderboltFamily loaded` → `hooks installed (Darwin 25, lateSleep(bool))`（macOS 15 上是
+`Darwin 24, lateSleep()`）→ `IOThunderboltController found` → `ICM firmware is running` → `[scan] ICM ready`。
 
 ## 10. IORegistry 状态
 
@@ -167,10 +186,11 @@ TBICMBridge 最多重试 5 次。每次重试前，把 NHI 端口（由 `getNHIP
 | `ICM State`、`FW Mode`、`Security Level`、`ICM ROM`、`ICM RAM` | 握手得到的 ICM 状态 |
 | `Translating`、`Mode`、`Write Policy`、`Shadow Mode`、`Diagnostics` | 当前配置 |
 | `TX by PDF`、`RX by PDF` | 按类型统计的包数 |
-| `Writes Shadowed`、`Writes Passed`、`Reads Overlaid`、`Reads Unattributed`、`Requests Swallowed`、`Shadow Auto-Unpinned`、`Shadow Full`、`EEPROM Ops`、`TX Unmapped` | 转译计数 |
+| `Writes Shadowed`、`Writes Passed`、`Reads Overlaid`、`Reads Unattributed`、`Requests Swallowed`、`Shadow Auto-Unpinned`、`Shadow Full`、`EEPROM Ops`、`TX Unmapped`、`RX CRC Errors` | 转译计数 |
 | `ICM Commands`、`ICM Command Failures`、`ICM Events`、`ICM Stray Responses`、`Approvals`、`Rescans`、`Kicks` | ICM 通道计数 |
 | `Hidden Adapters`、`PCI Devices Behind Upstream`、`Adapter Reads Hidden` | 适配器隐藏 |
 | `GO2SX Deferred`、`Defer GO2SX` | 睡眠顺序 |
 | `Root Switch Retries` | 开机重试 |
+| `Command Timeouts Restored` | 恢复成 100 ms 的命令数：macOS 26 上大于 0，macOS 15 上为 0 |
 | `Log` | 最近 256 行生命周期日志 |
 | `Trace` | 最近 1024 个包（仅 `-tbxdiag` / `-tbxdbg`），用 `tools/tbxtrace.py` 解码 |

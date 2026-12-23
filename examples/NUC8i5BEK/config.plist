@@ -489,13 +489,13 @@
 				<key>BundlePath</key>
 				<string>TBICMBridge.kext</string>
 				<key>Comment</key>
-				<string>TBICMBridge 0.1.0</string>
+				<string>TBICMBridge 0.2.4</string>
 				<key>Enabled</key>
 				<true/>
 				<key>ExecutablePath</key>
 				<string>Contents/MacOS/TBICMBridge</string>
 				<key>MaxKernel</key>
-				<string>24.99.99</string>
+				<string>25.99.99</string>
 				<key>MinKernel</key>
 				<string>23.0.0</string>
 				<key>PlistPath</key>

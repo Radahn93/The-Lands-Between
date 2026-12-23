@@ -105,6 +105,12 @@ static bool mapNhi() {
 
 	uint16_t vendor = pci->configRead16(kIOPCIConfigVendorID);
 	uint16_t device = pci->configRead16(kIOPCIConfigDeviceID);
+	if (vendor == 0xffff || device == 0xffff) {
+		// Not answering right now (powered off, link down): says nothing about what it is. The next
+		// scan or kick looks again.
+		TBXLOG("NHI config space reads all-ones, identified later");
+		return false;
+	}
 	g.nhiDevice = device;
 	if (!isAlpineRidgeNHI(vendor, device)) {
 		TBXLOG("NHI %04x:%04x is not an Alpine Ridge NHI, staying in pass-through", vendor, device);
@@ -156,6 +162,39 @@ static IOReturn mailbox(uint32_t cmd, uint32_t data) {
 // Carrier: ICM request/response through Apple's control path
 // ---------------------------------------------------------------------------------------------
 
+// macOS 15 gives every control command 100 ms per try (getTimeoutScaleFactor() x 100000 us), macOS 26 a
+// fixed 50 ms. With 3 retries that cuts a command from 400 to 200 ms, and everything here was measured
+// with the longer one. So while the ICM owns the fabric, commands keep the 100 ms. Commands that Apple
+// gives an explicit timeout (55 ms / 500 ms child scans) get it after this and are not affected.
+// The one command this does not reach is the connection manager's own read, created before poweredStart
+// told us that the ICM is running: see rootRetryAllowed().
+static constexpr uint64_t kCommandTimeoutUs = 100000;
+
+void keepCommandTimeout(ConfigCommand *cmd) {
+	if (!cmd || !g.translate || !g.mode || !g.fn.cmdGetTimeout || !g.fn.cmdSetTimeout)
+		return;
+	uint64_t t = g.fn.cmdGetTimeout(cmd);
+	if (t == 0 || t >= kCommandTimeoutUs)
+		return;
+	if (g.fn.cmdSetTimeout(cmd, kCommandTimeoutUs) == kIOReturnSuccess)   // refused while in progress
+		__atomic_fetch_add(&g.stats.timeoutsRestored, 1, __ATOMIC_RELAXED);
+}
+
+// With a device attached at power-on the ICM stays silent for about 780 ms after DRIVER_READY, and
+// createRootSwitch() reads the root router with that early command: 400 ms per call on macOS 15, 200 ms
+// on macOS 26. Five retries gave 2.4 s there but only 1.2 s here (26.7.5 cold boot with an X5 attached,
+// 2026-12-23: the 4th of 5 succeeded, 805 ms after DRIVER_READY). Keep the 2.4 s, whatever a call takes.
+static constexpr uint32_t kRootRetriesMin = 5, kRootRetriesMax = 16;
+static constexpr uint64_t kRootRetryBudgetMs = 2400;
+
+bool rootRetryAllowed(uint32_t done, uint64_t startAbs) {
+	if (done < kRootRetriesMin)
+		return true;
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time() - startAbs, &ns);
+	return done < kRootRetriesMax && ns < kRootRetryBudgetMs * 1000000ULL;
+}
+
 static bool ensureCarrier() {
 	if (g.carrier)
 		return true;
@@ -174,6 +213,7 @@ static bool ensureCarrier() {
 	g.carrierBuf = IOBufferMemoryDescriptor::withCapacity(kMaxPacket, kIODirectionIn);
 	if (g.carrierBuf)
 		g.fn.readSetRespMD(c, g.carrierBuf);
+	keepCommandTimeout(c);           // no-op when the initWithController hook already did it
 	g.carrier = c;
 	return true;
 }
@@ -187,6 +227,8 @@ static IOReturn icmRequest(const void *req, uint32_t reqLen, void *resp, uint32_
 	IOLockLock(gCarrierLock);
 	IOReturn ret = kIOReturnNotReady;
 	do {
+		if (g.goingDown || g.shutdown)
+			break;                       // unloaded (or about to be): nothing may be sent any more
 		if (!ensureCarrier())
 			break;
 		uint32_t n = (reqLen + 3) & ~3U;
@@ -244,6 +286,7 @@ static const char *stateName(IcmState s) {
 		case IcmState::NoResponse:   return "no-response";
 		case IcmState::Ready:        return "ready";
 		case IcmState::Unloaded:     return "unloaded";
+		case IcmState::Unusable:     return "unusable";
 	}
 	return "?";
 }
@@ -270,26 +313,40 @@ static void findController() {
 	svc->release();   // IOThunderboltController outlives us; no extra reference kept
 }
 
+// All-ones means the NHI did not answer (powered off, link down). It is never a register value.
+static inline bool readFwSts(uint32_t &fw) {
+	fw = mmioRead(REG_FW_STS);
+	return fw != 0xffffffffU;
+}
+
+// An Alpine Ridge NHI that cannot be read: shadow Apple's writes until we know better, unless this
+// controller was already found to run without the ICM.
+static void shadowWhileUnknown() {
+	if (g.icmState != IcmState::NotIcm)
+		g.translate = true;
+}
+
 // Cheap probe from IOThunderboltController::poweredStart(): decide early whether Apple's writes
 // must be kept away from the hardware.
 static void probeIcmLocked() {
 	if (g.mode == 0 || !mapNhi())
 		return;
-	uint32_t fw = mmioRead(REG_FW_STS);
-	if (fw == 0xffffffffU) {
+	uint32_t fw;
+	if (!readFwSts(fw)) {
 		// Controller not powered (RTD3): we cannot tell yet whether the ICM owns the fabric.
 		// ensureIcmReady() decides at Apple's first scan, before Apple sends anything.
+		shadowWhileUnknown();
 		TBXLOG("NHI reads all-ones at poweredStart: ICM state decided at the first scan");
 		return;
 	}
 	g.fwStsSeen = fw;
 	if (fw & REG_FW_STS_ICM_EN) {
+		g.icmSeen = true;
 		g.translate = true;
 		TBXLOG("ICM firmware is running (FW_STS 0x%08x): Apple writes will be shadowed", fw);
 	} else {
-		g.icmState = IcmState::NotIcm;
-		g.translate = false;
-		TBXLOG("ICM firmware not running (FW_STS 0x%08x): pass-through", fw);
+		// One early sample does not prove the ICM is absent; ensureIcmReady() confirms it.
+		TBXLOG("ICM_EN not set at poweredStart (FW_STS 0x%08x): decided at the first scan", fw);
 	}
 }
 
@@ -302,53 +359,101 @@ static void probeIcm() {
 	IOLockUnlock(g.icmLock);
 }
 
+// Caller holds g.icmLock. Returns true when the state is new, so repeated scans log it once.
+static bool setState(IcmState s) {
+	bool changed = g.icmState != s;
+	g.icmState = s;
+	return changed;
+}
+
 bool ensureIcmReady(const char *why) {
-	if (!g.hooksReady || g.mode == 0 || !g.icmLock)
+	if (!g.hooksReady || g.mode == 0 || !g.icmLock || g.shutdown)
 		return false;
 	findController();
+
+	// Sleep or shutdown may start while we wait for the lock, the firmware or an answer. Neither can
+	// wait for us (lateSleep runs with the controller gate held), so we notice and step aside.
+	const uint32_t epoch = g.powerEpoch;
+	auto overtaken = [epoch]() { return g.goingDown || g.shutdown || g.powerEpoch != epoch; };
 
 	bool ok = false;
 	IOLockLock(g.icmLock);
 	do {
+		if (overtaken())
+			break;
 		if (g.icmState == IcmState::Ready) {
 			ok = true;
 			break;
 		}
-		if (g.icmState == IcmState::NotIcm || g.icmState == IcmState::NotSupported ||
-		    g.icmState == IcmState::SafeMode)
+		// A different chip stays different. Every other state may be a passing one and is read again.
+		if (g.icmState == IcmState::NotSupported)
 			break;
 		if (!g.ctrl || !mapNhi())
 			break;
 
-		uint32_t fw = mmioRead(REG_FW_STS);
-		if (fw == 0xffffffffU) {
+		uint32_t fw;
+		bool answered = readFwSts(fw);
+		// Give a firmware that is just starting half a second before calling it absent.
+		for (int i = 0; answered && i < 10 && !(fw & REG_FW_STS_ICM_EN) &&
+		     g.icmState != IcmState::NotIcm && !overtaken(); i++) {
+			IOSleep(50);
+			answered = readFwSts(fw);
+		}
+		if (overtaken())
+			break;
+		if (!answered) {
+			shadowWhileUnknown();
 			TBXLOG("[%s] NHI reads all-ones, controller powered off?", why);
 			break;
 		}
+		g.fwStsSeen = fw;
 		if (!(fw & REG_FW_STS_ICM_EN)) {
-			g.icmState = IcmState::NotIcm;
-			g.translate = false;
-			TBXLOG("[%s] ICM not running (FW_STS 0x%08x), pass-through", why, fw);
+			if (g.icmSeen) {
+				// It owned the fabric earlier in this boot. Letting Apple write now would be the one
+				// mistake we cannot take back.
+				if (setState(IcmState::Unusable))
+					TBXLOG("[%s] ICM_EN dropped (FW_STS 0x%08x): writes stay shadowed", why, fw);
+			} else if (setState(IcmState::NotIcm)) {
+				g.translate = false;
+				shadowClear(false);
+				pendingClear();
+				TBXLOG("[%s] ICM not running (FW_STS 0x%08x), pass-through", why, fw);
+			}
 			break;
 		}
+		g.icmSeen = true;
 		g.translate = true;
 
-		// icm_ar_get_mode(): wait for NVM authentication, 60 x 50 ms
-		for (int i = 0; i < 60 && !(mmioRead(REG_FW_STS) & REG_FW_STS_NVM_AUTH_DONE); i++)
+		// icm_ar_get_mode(): wait for NVM authentication, 60 x 50 ms, and give up without it
+		for (int i = 0; answered && i < 60 && !(fw & REG_FW_STS_NVM_AUTH_DONE) && !overtaken(); i++) {
 			IOSleep(50);
-		g.fwStsSeen = mmioRead(REG_FW_STS);
-		g.outmailSeen = mmioRead(REG_OUTMAIL_CMD);
-		g.fwMode = (g.outmailSeen & REG_OUTMAIL_CMD_OPMODE_MASK) >> REG_OUTMAIL_CMD_OPMODE_SHIFT;
+			answered = readFwSts(fw);
+		}
+		if (overtaken())
+			break;
+		uint32_t out = answered ? mmioRead(REG_OUTMAIL_CMD) : 0xffffffffU;
+		if (!answered || out == 0xffffffffU) {
+			TBXLOG("[%s] NHI stopped answering during the handshake, tried again later", why);
+			break;
+		}
+		g.fwStsSeen = fw;
+		if (!(fw & REG_FW_STS_NVM_AUTH_DONE)) {
+			if (setState(IcmState::Unusable))
+				TBXLOG("[%s] ICM firmware not authenticated after 3 s (FW_STS 0x%08x), no handshake", why, fw);
+			break;
+		}
+		g.outmailSeen = out;
+		g.fwMode = (out & REG_OUTMAIL_CMD_OPMODE_MASK) >> REG_OUTMAIL_CMD_OPMODE_SHIFT;
 		if (g.fwMode == NHI_FW_SAFE_MODE) {
-			g.icmState = IcmState::SafeMode;
-			TBXLOG("[%s] ICM firmware in safe mode", why);
+			if (setState(IcmState::SafeMode))
+				TBXLOG("[%s] ICM firmware in safe mode", why);
 			break;
 		}
 		if (g.fwMode != NHI_FW_CM_MODE) {
 			// Linux refuses to drive the firmware in this mode, so do we. ICM_EN is still set,
 			// i.e. the firmware owns the fabric: keep shadowing Apple's writes (g.translate stays).
-			TBXLOG("[%s] ICM firmware in unexpected mode %u (Linux refuses this too), no handshake", why, g.fwMode);
-			g.icmState = IcmState::NotSupported;
+			if (setState(IcmState::Unusable))
+				TBXLOG("[%s] ICM firmware in unexpected mode %u (Linux refuses this too), no handshake", why, g.fwMode);
 			break;
 		}
 		if (g.allowAllDevs) {
@@ -361,6 +466,12 @@ bool ensureIcmReady(const char *why) {
 		IcmArDriverReadyResp rp {};
 		uint32_t rl = 0;
 		IOReturn r = icmRequest(&rq, sizeof(rq), &rp, sizeof(rp), &rl);
+		if (overtaken()) {
+			// Whatever came back belongs to the time before the transition: handshake again after wake.
+			g.icmState = IcmState::Unloaded;
+			TBXLOG("[%s] handshake overtaken by sleep or shutdown", why);
+			break;
+		}
 		if (r != kIOReturnSuccess || rl < sizeof(rp)) {
 			g.icmState = IcmState::NoResponse;
 			TBXLOG("[%s] ICM_DRIVER_READY not answered (0x%x, %u bytes). Writes stay shadowed.", why, r, rl);
@@ -386,11 +497,29 @@ bool icmSleepPending() {
 	return g.nhi && (g.icmState == IcmState::Ready || g.icmState == IcmState::NoResponse);
 }
 
+// ICM events that nobody handled yet describe a fabric we are about to give up.
+static void dropEvents() {
+	if (!g.lock)
+		return;
+	IOSimpleLockLock(g.lock);
+	g.evTail = g.evHead;
+	IOSimpleLockUnlock(g.lock);
+}
+
 void icmBeforeSleep() {
 	if (!g.icmLock)
 		return;
-	IOLockLock(g.icmLock);
-	if (g.nhi && (g.icmState == IcmState::Ready || g.icmState == IcmState::NoResponse)) {
+	g.goingDown = true;
+	__atomic_fetch_add(&g.powerEpoch, 1, __ATOMIC_ACQ_REL);
+	// Apple calls lateSleep with the controller gate held, and a handshake in flight (kick thread)
+	// holds icmLock while it needs that gate to finish: waiting without a limit would hang the sleep.
+	// Everything else that holds the lock sees goingDown and leaves within a mailbox timeout.
+	bool locked = false;
+	for (int i = 0; i < 600 && !(locked = IOLockTryLock(g.icmLock)); i++)
+		IOSleep(1);
+	if (!locked)
+		TBXLOG("sleep: a handshake is still in flight, ICM not unloaded");
+	if (locked && g.nhi && (g.icmState == IcmState::Ready || g.icmState == IcmState::NoResponse)) {
 		// Linux icm_suspend(): icm_fr_save_devices() + NHI_MAILBOX_DRV_UNLOADS
 		uint32_t fw0 = mmioRead(REG_FW_STS), in0 = mmioRead(REG_INMAIL_CMD), out0 = mmioRead(REG_OUTMAIL_CMD);
 		IOReturn r1 = mailbox(NHI_MAILBOX_SAVE_DEVS, 0);
@@ -401,11 +530,15 @@ void icmBeforeSleep() {
 		TBXLOG("sleep: SAVE_DEVS 0x%x DRV_UNLOADS 0x%x (before: FW_STS %08x INMAIL %08x OUTMAIL %08x; "
 		       "INMAIL after %08x / %08x)", r1, r2, fw0, in0, out0, in1, in2);
 	}
-	IOLockUnlock(g.icmLock);
+	if (locked)
+		IOLockUnlock(g.icmLock);
+	dropEvents();
 	// Everything Apple wrote before sleep is meaningless after the controller loses power;
 	// Apple re-configures during its wake scan and the shadow is rebuilt from that.
 	shadowClear(false);
 	pendingClear();
+	eepromDisarmAll();
+	g.goingDown = false;
 	if (g.mode)
 		scheduleKick(15000);
 }
@@ -413,6 +546,10 @@ void icmBeforeSleep() {
 void icmBeforeShutdown() {
 	if (!g.icmLock)
 		return;
+	// Final: no handshake, ICM command or rescan from here on, whatever is still queued or timed.
+	g.shutdown = true;
+	__atomic_fetch_add(&g.powerEpoch, 1, __ATOMIC_ACQ_REL);
+	dropEvents();
 	IOLockLock(g.icmLock);
 	if (g.nhi && (g.icmState == IcmState::Ready || g.icmState == IcmState::NoResponse)) {
 		IOReturn r = mailbox(NHI_MAILBOX_DRV_UNLOADS, 0);
@@ -431,6 +568,12 @@ void queueIcmEvent(const uint8_t *wire, uint32_t len) {
 	if (!g.lock || !g.evCall || len < 8)
 		return;
 	uint32_t n = (len - 4) & ~3U;                   // strip CRC
+	if ((uint8_t)rdBE(wire) == ICM_EVENT_DEVICE_DISCONNECTED) {
+		// Here and not in eventThread(): the DROM window has to be gone before a replacement on the
+		// same route can be scanned. link_info is the upper half of the second dword.
+		uint32_t li = n >= sizeof(IcmFrEventDeviceDisconnected) ? rdBE(wire + 4) >> 16 : 0;
+		eepromDisarm(li & ICM_LINK_INFO_LINK_MASK, (li & ICM_LINK_INFO_DEPTH_MASK) >> ICM_LINK_INFO_DEPTH_SHIFT);
+	}
 	IOSimpleLockLock(g.lock);
 	IcmEvent &ev = g.events[g.evHead % kEventSlots];
 	for (uint32_t i = 0; i < n; i += 4)
@@ -468,12 +611,24 @@ static void approveDevice(const IcmFrEventDeviceConnected *e) {
 	TBXLOG("approve device key %u id %u -> 0x%x", e->connection_key, e->connection_id, r);
 }
 
+// ICM state as an event should see it. Taking the handshake lock makes an event that arrives right
+// behind the DRIVER_READY answer wait until the state and the security level are valid.
+static IcmState settledState(uint32_t *securityLevel) {
+	IOLockLock(g.icmLock);
+	IcmState st = g.icmState;
+	*securityLevel = g.securityLevel;
+	IOLockUnlock(g.icmLock);
+	return (g.goingDown || g.shutdown) ? IcmState::Unloaded : st;
+}
+
 static void eventThread(thread_call_param_t, thread_call_param_t) {
 	IcmEvent ev;             // ~260 bytes on the stack; a thread call may run on several threads
 	bool rescan = false;
 	while (popEvent(&ev)) {
 		if (ev.len < sizeof(IcmHdr))
 			continue;
+		uint32_t sl = 0xff;
+		const IcmState st = settledState(&sl);
 		const IcmHdr *h = reinterpret_cast<const IcmHdr *>(ev.data);
 		switch (h->code) {
 			case ICM_EVENT_DEVICE_CONNECTED: {
@@ -488,7 +643,7 @@ static void eventThread(thread_call_param_t, thread_call_param_t) {
 				// Before DRIVER_READY the ICM approved devices by itself. In SL1 it now waits for us;
 				// keep the old behaviour so hot-plug works exactly as before.
 				if (!(li & (ICM_LINK_INFO_APPROVED | ICM_LINK_INFO_REJECTED)) && g.autoApprove &&
-				    g.securityLevel == SL_USER)
+				    st == IcmState::Ready && sl == SL_USER)
 					approveDevice(e);
 				rescan = true;
 				break;
@@ -521,7 +676,7 @@ static void eventThread(thread_call_param_t, thread_call_param_t) {
 }
 
 static void rescanThread(thread_call_param_t, thread_call_param_t) {
-	if (!g.rescanOnEvent)
+	if (!g.rescanOnEvent || g.shutdown)      // during sleep Apple's startRescan() ignores the call itself
 		return;
 	if (!g.cm && g.ctrl && g.fn.ctrlGetConnMgr)
 		g.cm = g.fn.ctrlGetConnMgr(g.ctrl);
@@ -696,6 +851,8 @@ static void publishThread(thread_call_param_t, thread_call_param_t) {
 	setNum(d, "Adapter Reads Hidden", g.stats.adaptersHidden);
 	setNum(d, "GO2SX Deferred", g.stats.go2sxDeferred);
 	setNum(d, "Root Switch Retries", g.stats.rootRetries);
+	setNum(d, "RX CRC Errors", g.stats.rxCrcErrors);
+	setNum(d, "Command Timeouts Restored", g.stats.timeoutsRestored);
 	setNum(d, "Defer GO2SX", g.deferGo2Sx);
 	setNum(d, "Diagnostics", g.diag);
 
@@ -744,6 +901,8 @@ static void armKick(uint32_t delayMs) {
 }
 
 static void kickThread(thread_call_param_t, thread_call_param_t) {
+	if (g.shutdown)
+		return;
 	findController();
 	if (!g.ctrl)
 		return;

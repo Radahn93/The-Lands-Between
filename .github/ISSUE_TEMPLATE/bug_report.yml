@@ -27,14 +27,14 @@ body:
     id: macos
     attributes:
       label: macOS version and build / macOS 版本和版本号
-      placeholder: e.g. 15.8.3 (24H241)
+      placeholder: e.g. 26.7.5 (25G450)
     validations:
       required: true
   - type: input
     id: versions
     attributes:
       label: TBICMBridge and Lilu versions / TBICMBridge 和 Lilu 版本
-      placeholder: e.g. TBICMBridge 0.1.0, Lilu 1.7.2
+      placeholder: e.g. TBICMBridge 0.2.4, Lilu 1.7.2
     validations:
       required: true
   - type: input

@@ -2,7 +2,7 @@
 
 English | [简体中文](DESIGN.zh-CN.md)
 
-Technical reference for version 0.1.0: what is hooked, how each kind of packet is translated, and how
+Technical reference for version 0.2.4: what is hooked, how each kind of packet is translated, and how
 boot, hot-plug, sleep and shutdown are sequenced. Why it ended up this way is explained in
 [DEVELOPMENT.md](DEVELOPMENT.md).
 
@@ -38,18 +38,20 @@ routed, the plugin stays inactive.
 | IOThunderboltFamily | `IOThunderboltControlPath::rxCommandCallback` | core | receive choke point: overlay, complete, consume |
 | IOThunderboltFamily | `IOThunderboltConnectionManager::scan / rescan / wakeScan / earlyWakeScan` | core | make sure the ICM handshake is done before Apple scans |
 | IOThunderboltFamily | `IOThunderboltController::poweredStart` | core | map the NHI, probe the ICM |
-| IOThunderboltFamily | `IOThunderboltController::lateSleep` | core | unload the ICM after Apple's controller sleep traffic |
+| IOThunderboltFamily | `IOThunderboltController::lateSleep()`, on macOS 26 `lateSleep(bool)` | core | unload the ICM after Apple's controller sleep traffic |
 | IOThunderboltFamily | `IOThunderboltController::systemWillShutdown` | optional | `DRV_UNLOADS` before shutdown / restart |
 | IOThunderboltFamily | `IOThunderboltEEPROM::setRouteString / setCapabilityOffset` | optional | learn the DROM bit-bang window |
 | IOThunderboltFamily | `IOThunderboltConnectionManager::createRootSwitch` | optional | retry while the ICM is still enumerating |
 | IOThunderboltFamily | `IOThunderboltController::start` | optional | provide a stable Domain UUID |
+| IOThunderboltFamily | `IOThunderboltConfigCommand::initWithController` | optional | keep the 100 ms command timeout on macOS 26 |
 | AppleThunderboltNHI | `AppleThunderboltNHIType3::lateSleep / signalGo2Sx / waitForOk2Go2Sx` | all or none | hold GO2SX until the ICM is unloaded |
 | both | scan counters, `Controller::sleep`, NHI / HAL sleep steps | `-tbxdiag` only | logging, behaviour unchanged |
 
 Apple functions that are called but not hooked include `IOThunderboltControlPath::completeCommand`,
 the transmit / receive command accessors, `IOThunderboltConfigReadCommand` construction and
-`submitSynchronous()`, `IOThunderboltConnectionManager::startRescan()`, `getNHIPort()`,
-`getRootSwitch()` and `IOThunderboltPort::setBusyState()`.
+`submitSynchronous()`, `IOThunderboltConfigCommand::getTimeout()` / `setTimeout()`,
+`IOThunderboltConnectionManager::startRescan()`, `getNHIPort()`, `getRootSwitch()` and
+`IOThunderboltPort::setBusyState()`.
 
 ## 3. Translation rules
 
@@ -58,6 +60,10 @@ Sent to the hardware unchanged. When the response comes back, any shadowed dword
 overlaid and the CRC is recomputed. Switch-space shadows are keyed with port 0; port and hop-space
 responses are overlaid only if they match the in-flight request (otherwise counted as
 `Reads Unattributed`).
+
+The CRC of read and error responses is checked first. A damaged frame is handed to Apple untouched
+(`RX CRC Errors`): Apple rejects it and retries, and it can neither complete a write nor get a valid CRC from
+the overlay. ICM frames are not checked, as in Linux.
 
 ### Writes
 Rewritten into a read of the same route, space, port, offset and length (up to 60 dwords). When the
@@ -78,9 +84,12 @@ If Apple reads the same pinned value 32 times (`tbxunpin`) with less than 2 s be
 polling a self-clearing command or status bit. The dword is handed back to the hardware.
 
 ### Exceptions
-- **EEPROM window.** `IOThunderboltEEPROM` reads device DROMs by bit-banging 8 dwords at the router's
-  capability offset. These switch-space writes are let through (`tbxwr=1`, default), as Linux does in
-  ICM mode; otherwise System Information has no device names.
+- **EEPROM window.** `IOThunderboltEEPROM` reads device DROMs by bit-banging one register, the EEPROM
+  control register at capability + 4. Only single-dword switch-space writes to it are let through
+  (`tbxwr=1`, default), as Linux does in ICM mode; otherwise System Information has no device names. The
+  neighbouring plug-event mask (capability + 1) is shadowed like everything else: in ICM mode Linux does not
+  touch it either. The window closes when the device is disconnected, before sleep, and when Apple's
+  EEPROM object moves to another route; Apple sets route and capability again before every DROM read.
 - **Hidden host adapters.** At start-up the plugin lists the PCI devices behind the controller's
   upstream bridge. Host PCIe down adapters whose hot-plug bridge does not exist (adapter 7 on the
   single-port JHL6340) are reported as unused when Apple reads their adapter type, so Apple's PCIe
@@ -103,8 +112,9 @@ than a quarter are tombstones.
 
 ICM commands do not get their own ring. One of Apple's `IOThunderboltConfigReadCommand` objects is
 allocated once as a carrier and sent with `submitSynchronous()`. The TX hook replaces its frame with an
-`ICM_CMD` (PDF 11); the RX hook completes the carrier when the `ICM_RESP` (PDF 12) arrives, claiming it
-atomically so that a late response after a timeout is counted as stray instead of completing twice.
+`ICM_CMD` (PDF 11); the RX hook completes the carrier when the `ICM_RESP` (PDF 12) arrives. The response must
+carry the command code of the current request, and it claims the carrier atomically, so a late response is
+counted as stray instead of completing the wrong command or completing twice.
 
 Handshake (as Linux `icm_ar_*`, run before Apple's first scan and again after wake):
 
@@ -116,11 +126,24 @@ Handshake (as Linux `icm_ar_*`, run before Apple's first scan and again after wa
 
 Linux also resets both physical ports at this point; TBICMBridge deliberately does not.
 
+Only "not an Alpine Ridge NHI" is final. Everything else is read again at the next scan: an NHI that reads
+all-ones, `ICM_EN` clear, NVM not authenticated after 3 s or an unexpected opmode (the last two set the state
+`unusable`). If `ICM_EN` drops after the ICM has been seen running, the state is also `unusable` and Apple's writes
+stay shadowed.
+
+### Command timeout
+macOS 15 gives a control command 100 ms per try, macOS 26 only 50 ms. With three retries a command waits 200 ms
+instead of 400 ms, while everything here was measured with the longer time. While the ICM is in charge, a
+command created with less than 100 ms is set back to 100 ms (`Command Timeouts Restored`). Timeouts that Apple sets
+explicitly come later and are not affected. The connection manager's own read command is created before the
+ICM has been detected and keeps its 50 ms; the retry rule in §7 makes up for that.
+
 ## 5. Events
 
-- **Device connected.** In SL1, if the device is not yet approved, send `ICM_APPROVE_DEVICE`
-  (`-tbxnoapprove` skips it). Then call `startRescan()` 250 ms later from a worker thread.
-- **Device disconnected.** Drop the shadows of all non-root routes, then rescan.
+- **Device connected.** In SL1, if the device is not yet approved and the ICM is ready, send
+  `ICM_APPROVE_DEVICE` (`-tbxnoapprove` skips it). Then call `startRescan()` 250 ms later from a worker thread.
+- **Device disconnected.** Close the EEPROM windows of the device and everything behind it as soon as the
+  event arrives, drop the shadows of all non-root routes, then rescan.
 - The event ring holds 8 events; when full the oldest is dropped.
 
 ## 6. Sleep, wake and shutdown
@@ -129,11 +152,14 @@ Linux also resets both physical ports at this point; TBICMBridge deliberately do
 2. `AppleThunderboltNHIType3::lateSleep` calls `signalGo2Sx()`. While the ICM is loaded TBICMBridge
    holds it (`GO2SX Deferred`).
 3. After the controller's `lateSleep`, TBICMBridge sends mailbox `SAVE_DEVS` and `DRV_UNLOADS` and
-   clears the shadow table. The ICM is now in its "no driver" state.
+   clears the shadow table, the EEPROM windows and any ICM events not handled yet. The ICM is now in its
+   "no driver" state. Apple holds the controller gate here, and a handshake in flight needs that gate to finish,
+   so TBICMBridge waits for it at most 0.6 s; the handshake is done again after wake.
 4. The held GO2SX is sent right before Apple's `waitForOk2Go2Sx()`, or when `lateSleep` returns if Apple
    skips the wait.
 5. On wake, `earlyWakeScan` / `wakeScan` find the ICM unloaded and redo the handshake first.
-6. On shutdown / restart, `systemWillShutdown` sends `DRV_UNLOADS`.
+6. On shutdown / restart, `systemWillShutdown` sends `DRV_UNLOADS`. After that no handshake, ICM command or
+   rescan is started any more.
 
 `-tbxnodefer` restores Apple's original order (GO2SX first).
 
@@ -142,7 +168,8 @@ Linux also resets both physical ports at this point; TBICMBridge deliberately do
 ### Root switch retries
 With a device attached at power-on, the ICM answers `DRIVER_READY` but is still enumerating the
 device, and Apple's first `createRootSwitch()` read can go unanswered. If it fails while the ICM is
-alive, TBICMBridge retries up to 5 times. Before each retry the NHI port (from `getNHIPort()`, checked
+alive, TBICMBridge retries at least 5 times and until 2.4 s have passed since the first call, at most 16
+times. One call takes about 400 ms on macOS 15 and 200 ms on macOS 26; the ICM needs about 0.8 s. Before each retry the NHI port (from `getNHIPort()`, checked
 to be an `IOThunderboltPort`) is set busy again, as Apple's first call does; if the retry fails too, it
 is set idle again. Retries stop as soon as `getRootSwitch()` returns a switch.
 
@@ -165,7 +192,8 @@ every 10 s, at most 3 times.
 - Everything is resolved by symbol name; the translation path uses no structure offsets.
 - Missing core symbols, failed allocations or failed routing: log one line, stay inactive.
 - Non-Alpine-Ridge NHI, ICM not enabled or not in CM mode: no handshake. Translation stays on as long
-  as `ICM_EN` is set, so Apple's writes never reach an ICM-managed router.
+  as `ICM_EN` is set, and for the rest of the boot once it has been seen set. Apart from the EEPROM control
+  register (§3), Apple's writes do not reach an ICM-managed router.
 - MMIO is not touched while the ICM is unloaded; an all-ones read means the controller is powered down
   and changes no state.
 - Spin locks guard the shadow table, pending writes and the trace; mailbox access, `IOSleep` and
@@ -177,7 +205,7 @@ every 10 s, at most 3 times.
 
 | Step | Where | What happens |
 |---|---|---|
-| 1 | OpenCore | appends Lilu and TBICMBridge (in `Kernel → Add` order) to the in-memory kernel collection; `MinKernel` / `MaxKernel` limit it to Darwin 23–24 |
+| 1 | OpenCore | appends Lilu and TBICMBridge (in `Kernel → Add` order) to the in-memory kernel collection; `MinKernel` / `MaxKernel` limit it to Darwin 23–25 |
 | 2 | kext loading | `OSBundleRequired = Root`, depends on Lilu, matches `IOResources`: loaded in the first matching pass, after Lilu |
 | 3 | `TBICMBridge_kern_start` | Lilu `requestAccess()`, `shouldLoad()` (checks `-tbxoff`, kernel version, Safe Mode), registers for IOThunderboltFamily and AppleThunderboltNHI; no patching yet |
 | 4 | console start | Lilu closes registration; later plugins would get `TooLate` |
@@ -188,8 +216,8 @@ every 10 s, at most 3 times.
 | 9 | resident | the plugin's own IOService stays loaded, so the hooked code is never unloaded |
 
 Expected log order (`log show --last boot --predicate 'eventMessage CONTAINS "TBICMBridge"'`):
-`TBICMBridge starting` → `IOThunderboltFamily loaded` → `hooks installed` → `IOThunderboltController found`
-→ `ICM firmware is running` → `[scan] ICM ready`.
+`TBICMBridge starting` → `IOThunderboltFamily loaded` → `hooks installed (Darwin 25, lateSleep(bool))` (macOS 15:
+`Darwin 24, lateSleep()`) → `IOThunderboltController found` → `ICM firmware is running` → `[scan] ICM ready`.
 
 ## 10. IORegistry status
 
@@ -201,10 +229,11 @@ Published as the `TBICMBridge` dictionary on `IOThunderboltController`, every 5 
 | `ICM State`, `FW Mode`, `Security Level`, `ICM ROM`, `ICM RAM` | ICM status from the handshake |
 | `Translating`, `Mode`, `Write Policy`, `Shadow Mode`, `Diagnostics` | current configuration |
 | `TX by PDF`, `RX by PDF` | packet counts by type |
-| `Writes Shadowed`, `Writes Passed`, `Reads Overlaid`, `Reads Unattributed`, `Requests Swallowed`, `Shadow Auto-Unpinned`, `Shadow Full`, `EEPROM Ops`, `TX Unmapped` | translation counters |
+| `Writes Shadowed`, `Writes Passed`, `Reads Overlaid`, `Reads Unattributed`, `Requests Swallowed`, `Shadow Auto-Unpinned`, `Shadow Full`, `EEPROM Ops`, `TX Unmapped`, `RX CRC Errors` | translation counters |
 | `ICM Commands`, `ICM Command Failures`, `ICM Events`, `ICM Stray Responses`, `Approvals`, `Rescans`, `Kicks` | ICM channel counters |
 | `Hidden Adapters`, `PCI Devices Behind Upstream`, `Adapter Reads Hidden` | adapter hiding |
 | `GO2SX Deferred`, `Defer GO2SX` | sleep ordering |
 | `Root Switch Retries` | boot retries |
+| `Command Timeouts Restored` | commands set back to 100 ms: above 0 on macOS 26, 0 on macOS 15 |
 | `Log` | last 256 lifecycle lines |
 | `Trace` | last 1024 packets (`-tbxdiag` / `-tbxdbg` only), decoded by `tools/tbxtrace.py` |
