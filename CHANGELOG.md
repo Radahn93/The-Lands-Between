@@ -10,6 +10,32 @@ All notable changes to this project are documented here. Version numbers are tho
 internal test builds made while the driver was being developed on the test machine and were never
 published as downloads. The same goes for 0.2.2 and 0.2.3: their changes are part of 0.2.4. The reasoning behind each step is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
+## 0.3.0 — 2026-12-28
+
+Thunderbolt networking with another computer, experimental and off by default. Without the new boot-arg `-tbxbridge`
+the plugin is meant to behave as 0.2.4.
+
+### Added
+- `-tbxbridge`: macOS's own Thunderbolt Bridge works while the ICM is in charge. The plugin answers Apple's search for
+  the peer from the ICM's event, translates between the two UUIDs this computer has, sends `APPROVE_XDOMAIN` with the
+  path numbers Apple chose, and takes the path down through the ICM mailbox. Tested with one Windows 10 PC.
+- When another computer was already connected at boot, its lanes are switched off and on once, so that both sides log in
+  again; after a wake only if the firmware reports a connection of its own. `-tbxnoretrain` turns this off.
+- Faster sending. One thread of Apple's sends everything, and on a machine without an IOMMU two of the things it does for
+  every frame lead to nothing: rebuilding the frame's DMA object, and locking 16 queues of which one is used. Leaving
+  them out raised what leaves the Mac from 12.3 to 15.3 Gb/s (`tbxfast=0` restores Apple's way).
+- `tools/bridge-mtu.sh` (large packets at every start), `tools/peer.py`, `tools/speed.py`, and three analysis tools for
+  Apple's trace points and kernel samples.
+- 126 more checks in `tests/`, now 171.
+
+### Changed
+- End-to-end flow control is switched off for the transmit ring of the network (`-tbxtxe2e` keeps it). With it only about
+  75 MB/s reached the PC. The price: a peer that cannot keep up loses packets.
+
+### Tested
+- On hardware with macOS 26.7.5, a Windows 10 PC and a Samsung X5, always with `-tbxbridge`. Not run on macOS 15 hardware.
+  Details and measurements are in the [README](README.md#thunderbolt-networking-experimental).
+
 ## 0.2.4 — 2026-12-23
 
 macOS 26 support, and fixes from a third audit against Apple's binary.

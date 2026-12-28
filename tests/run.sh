@@ -20,5 +20,5 @@ if ! bash -c '"$0"' "$OUT/probe" > /dev/null 2>&1; then
   echo "note: AddressSanitizer does not start on this macOS: using UBSan + Guard Malloc"
 fi
 clang++ -std=c++17 -O1 -g -fsanitize=$SAN -fno-sanitize-recover=undefined -Wno-unused \
-  -I"$OUT" -I"$HERE" -I"$SRC" "$HERE/tests.cpp" "$SRC/tbx_xlate.cpp" "$SRC/tbx_icm.cpp" -o "$OUT/tests"
+  -I"$OUT" -I"$HERE" -I"$SRC" "$HERE/tests.cpp" "$SRC/tbx_xlate.cpp" "$SRC/tbx_icm.cpp" "$SRC/tbx_bridge.cpp" -o "$OUT/tests"
 ${GUARD[@]+"${GUARD[@]}"} "$OUT/tests"

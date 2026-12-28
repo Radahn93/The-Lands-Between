@@ -55,6 +55,13 @@ static constexpr uint32_t kMaxPacket      = 256;          // IOThunderboltContro
 static constexpr uint32_t kHdrBytes       = 12;           // route_hi, route_lo, address
 static constexpr uint32_t kMaxReadDwords  = (kMaxPacket - kHdrBytes - 4) / 4; // 60
 
+// Lane adapter status and control (Linux PHY_PORT_CS1), port space. Seen on this NUC: 0x0824003c on both
+// lanes with a device attached (state 2), 0x1c14001c with nothing attached (state 7).
+static constexpr uint32_t kLaneCs1         = 0x37;
+static constexpr uint32_t kLaneCs1Disable  = 1U << 14;
+static inline uint32_t laneState(uint32_t cs1) { return (cs1 >> 26) & 0xf; }
+static constexpr uint32_t kLaneUp          = 2;
+
 // Address dword (CPU order). Matches Apple's packing in prepareForExecution:
 //   offset[12:0] | length[18:13] | port[24:19] | space[26:25] | seq[28:27]
 struct Addr {
@@ -101,6 +108,7 @@ enum : uint8_t {
 	ICM_APPROVE_DEVICE     = 0x04,
 	ICM_CHALLENGE_DEVICE   = 0x05,
 	ICM_ADD_DEVICE_KEY     = 0x06,
+	ICM_XDOMAIN_PACKET_SENT = 0x08,     // response only, unasked; not in Linux, name from what it follows
 	ICM_GET_ROUTE          = 0x0a,
 	ICM_APPROVE_XDOMAIN    = 0x10,
 	ICM_DISCONNECT_XDOMAIN = 0x11,
@@ -170,6 +178,35 @@ struct __attribute__((packed)) IcmFrEventDeviceDisconnected {
 	uint16_t link_info;
 };
 
+// Another host (XDomain) appeared or left. local_* is how the firmware presents this computer to the peer.
+struct __attribute__((packed)) IcmFrEventXDomainConnected {
+	IcmHdr   hdr;
+	uint16_t reserved;
+	uint16_t link_info;
+	uint8_t  remote_uuid[16];
+	uint8_t  local_uuid[16];
+	uint32_t local_route_hi, local_route_lo;
+	uint32_t remote_route_hi, remote_route_lo;
+};
+
+struct __attribute__((packed)) IcmFrEventXDomainDisconnected {
+	IcmHdr   hdr;
+	uint16_t reserved;
+	uint16_t link_info;
+	uint8_t  remote_uuid[16];
+};
+
+// Request and answer have the same layout. Path = HopID on the cable, ring = NHI ring number.
+struct __attribute__((packed)) IcmFrApproveXDomain {
+	IcmHdr   hdr;
+	uint16_t reserved;
+	uint16_t link_info;          // link and depth only
+	uint8_t  remote_uuid[16];
+	uint16_t transmit_path, transmit_ring;
+	uint16_t receive_path, receive_ring;
+};
+static_assert(sizeof(IcmFrEventXDomainConnected) == 56 && sizeof(IcmFrEventXDomainDisconnected) == 24 && sizeof(IcmFrApproveXDomain) == 32, "ICM XDomain layout");
+
 enum : uint16_t {
 	ICM_LINK_INFO_LINK_MASK   = 0x0007,
 	ICM_LINK_INFO_DEPTH_SHIFT = 4,
@@ -177,6 +214,26 @@ enum : uint16_t {
 	ICM_LINK_INFO_APPROVED    = 1 << 8,
 	ICM_LINK_INFO_REJECTED    = 1 << 9,
 	ICM_LINK_INFO_BOOT        = 1 << 10,
+};
+
+// ---------------------------------------------------------------------------------------------
+// XDomain discovery protocol (PDF 6 request / 7 response), as Linux xdomain.c and Apple's
+// IOThunderboltLocalNode::listenerCallback() speak it. After the 12-byte header: protocol UUID
+// (dwords 3..6), type (dword 7), body. Dword 2 holds the payload length in dwords and the sequence
+// number (<< 27). UUIDs are their 16 raw bytes, dword-swapped like everything else.
+// ---------------------------------------------------------------------------------------------
+static constexpr uint8_t kXdpUuid[16] {0xb6, 0x38, 0xd7, 0x0e, 0x42, 0xff, 0x40, 0xbb, 0x97, 0xc2, 0x90, 0xe2, 0xc0, 0xb2, 0xff, 0x07};
+static constexpr uint32_t kXdpTypeOff = 28, kXdpBodyOff = 32;
+
+enum : uint32_t {
+	XDP_UUID_REQUEST_OLD    = 1,
+	XDP_UUID_RESPONSE       = 2,
+	XDP_PROPERTIES_REQUEST  = 3,
+	XDP_ERROR_RESPONSE      = 7,
+	XDP_UUID_REQUEST        = 12,
+	XDP_LINK_CHANGE_REQUEST = 17,
+	XDP_TYPE_UNKNOWN        = 0x7f,   // not a protocol value: Apple answers it with "unknown packet"
+	XDP_ERROR_UNKNOWN_PACKET = 1,     // 4 (not ready) would make Apple try again up to 120 times
 };
 
 // Security level reported by DRIVER_READY (Linux enum tb_security_level)
@@ -187,6 +244,9 @@ enum : uint32_t { SL_NONE = 0, SL_USER = 1, SL_SECURE = 2, SL_DPONLY = 3, SL_USB
 // (verified: no access to 0x39900..0x39944 or REG_RESET 0x39898 in AppleThunderboltNHI 7.2.81).
 // ---------------------------------------------------------------------------------------------
 enum : uint32_t {
+	REG_CAPS                     = 0x39640,     // the one register here that Apple reads as well
+	REG_CAPS_RINGS_MASK          = 0x000003ff,  // rings per direction, numbered from 0
+
 	REG_INMAIL_DATA              = 0x39900,
 	REG_INMAIL_CMD               = 0x39904,
 	REG_OUTMAIL_CMD              = 0x3990c,

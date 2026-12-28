@@ -13,6 +13,8 @@
 //    * reset / CM override / prepare-to-sleep requests -> swallowed
 //    * ICM events     -> turned into an IOThunderboltConnectionManager rescan
 //    * ICM commands   -> carried through Apple's own control-path queue (one channel, no races)
+//    * another host   -> optional (-tbxbridge, 0.3.0): Apple's own Thunderbolt networking runs, the ICM
+//                        builds the data path. See tbx_bridge.cpp
 //
 
 #ifndef tbx_hpp
@@ -52,6 +54,8 @@ struct RxCommand;
 struct Controller;
 struct ConnManager;
 struct Eeprom;
+struct Path;                  // IOThunderboltPath
+struct Port;                  // IOThunderboltPort
 
 // Function pointer table resolved from IOThunderboltFamily (all names verified in the 9.3.3 of macOS
 // 15.8.3 24H241 and in the 9.3.3 of macOS 26.7.5 25G450: same version number, different binaries).
@@ -63,6 +67,7 @@ struct AppleFns {
 	uint8_t (*txGetEOF)(TxCommand *);
 	void (*txSetEOF)(TxCommand *, uint8_t);
 	void (*txSetSOF)(TxCommand *, uint8_t);
+	void *(*txGetDMACommand)(TxCommand *);             // optional
 
 	// IOThunderboltReceiveCommand
 	IOMemoryDescriptor *(*rxGetMD)(RxCommand *);
@@ -100,6 +105,20 @@ struct AppleFns {
 	void *(*cmGetNHIPort)(ConnManager *);         // IOThunderboltConnectionManager::getNHIPort
 	void *(*cmGetRootSwitch)(ConnManager *);      // IOThunderboltConnectionManager::getRootSwitch
 	const OSMetaClass *mcPort;                    // IOThunderboltPort::gMetaClass
+	// Thunderbolt networking (only with -tbxbridge, all or none)
+	void (*rxSetEOF)(RxCommand *, uint8_t);
+	void (*rxSetRecvLength)(RxCommand *, uint64_t);
+	void *(*ctrlGetLocalNode)(Controller *);
+	void (*nodeGetDomainUUID)(void *localNode, uint8_t *uuid);
+	Port *(*ctrlGetNHIPort)(Controller *);
+	Port *(*pathGetSrcPort)(Path *);
+	Port *(*pathGetDstPort)(Path *);
+	uint32_t (*pathGetSrcHop)(Path *);            // allocated HopIDs; on the NHI port that is the ring
+	uint32_t (*pathGetDstHop)(Path *);
+	uint64_t (*portGetRoute)(Port *);
+	uint32_t (*portGetNumber)(Port *);
+	uint16_t (*portGetMaxInHop)(Port *);
+	void (*portSetMaxInHop)(Port *, uint16_t);
 };
 
 // Original function pointers of routed functions.
@@ -139,6 +158,11 @@ struct Originals {
 	mach_vm_address_t ctrlStart {0};
 	mach_vm_address_t eepromSetRoute {0};
 	mach_vm_address_t eepromSetCap {0};
+	mach_vm_address_t pathActivateSync {0};
+	mach_vm_address_t pathDeactivateSync {0};
+	mach_vm_address_t txQueueE2E {0};
+	mach_vm_address_t txBindToMapper {0};
+	mach_vm_address_t queueDequeue {0};
 };
 
 enum class IcmState : uint32_t {
@@ -188,6 +212,17 @@ struct Stats {
 	uint64_t rootRetries;         // createRootSwitch retried while the ICM was still busy
 	uint64_t rxCrcErrors;         // read/error responses with a bad CRC, left to Apple untouched
 	uint64_t timeoutsRestored;    // commands created with macOS 26's 50 ms default, set back to 100 ms
+	// Thunderbolt networking
+	uint64_t xdPeers;             // XDOMAIN_CONNECTED events taken
+	uint64_t xdReadsAnswered;     // reads of the peer's router ended with "loop"
+	uint64_t xdUuidsAnswered;     // UUID requests answered from the ICM event
+	uint64_t xdUuidSwaps;         // frames in which a UUID was exchanged
+	uint64_t xdBondingRefused;
+	uint64_t xdApproved, xdApproveFailures;
+	uint64_t xdDisconnects;
+	uint64_t xdFastBinds;
+	uint64_t xdRetrains;
+	uint64_t xdPortFixes;         // hop entries of the NHI that Apple addressed to port 0
 };
 
 struct TraceEntry {
@@ -214,12 +249,25 @@ static constexpr size_t kMaxPending = 8;
 static constexpr size_t kMaxEeprom = 16;
 static constexpr size_t kEventSlots = 8;
 
+enum PendingKind : uint8_t {
+	PkWrite      = 1,        // shadowed write
+	PkSwallow    = 2,        // swallowed request, ends with success
+	PkLoop       = 3,        // read of another host's router, ends with kStatusLoop
+	PkUuid       = 4,        // XDomain UUID request, turned into the peer's answer
+	PkRefuse     = 5,        // XDomain link change request, turned into an error answer
+};
+
+// What IOThunderboltConfigReadCommand::complete() makes of error code 8 ("loop") in 15.8.3 and 26.7.5:
+// the router at the other end belongs to another host. The only status that lets
+// IOThunderboltSwitch::discoverXDomainLinksForPort() go on to processXDomainChild().
+static constexpr int kStatusLoop = (int)0xe0074108;
+
 struct Pending {
 	ConfigCommand *cmd;
 	uint64_t route;
 	uint32_t sentAddr;       // address dword actually transmitted (CPU order)
 	uint32_t space, port, offset, length;
-	uint8_t  kind;           // 1 = shadowed write, 2 = swallowed request
+	uint8_t  kind;           // PendingKind
 	uint64_t stamp;
 	uint32_t data[64];       // Apple's write payload, wire order
 };
@@ -240,6 +288,9 @@ struct IcmEvent {
 	uint8_t  data[kMaxPacket];
 };
 
+// What Apple does for every frame of the network and what this plugin leaves out: item 9 in tbx_bridge.cpp.
+enum FastBits : uint32_t { FastBind = 1, FastQueues = 2, FastAll = 3 };
+
 struct State {
 	// configuration (boot-args)
 	uint32_t mode        {1};          // tbxmode: 0 = monitor only, 1 = translate
@@ -253,6 +304,10 @@ struct State {
 	bool     deferGo2Sx  {true};       // -tbxnodefer: let Apple send GO2SX before the ICM is unloaded
 	uint64_t hideOverride {~0ULL};     // tbxhide=<port mask>: route-0 PCIe adapters to report inactive
 	bool     fixDomainUuid {true};     // -tbxnouuid: keep Apple's random per-boot Domain UUID
+	bool     bridge      {false};      // -tbxbridge: Thunderbolt networking (off: nothing below changes)
+	bool     bridgeRetrain {true};     // -tbxnoretrain: leave a connection the firmware made alone as it is
+	bool     bridgeTxE2E {false};      // -tbxtxe2e: flow control on the transmit ring as Apple wants it (slow)
+	uint32_t bridgeFast {FastAll};     // tbxfast=<bits>: work per frame that is left out
 
 	// resolved Apple API / originals
 	AppleFns   fn {};
@@ -283,6 +338,9 @@ struct State {
 	volatile bool goingDown {false};
 	volatile bool shutdown {false};
 	volatile uint32_t powerEpoch {0};
+	// When DRIVER_READY went out in this power cycle: right after it the firmware reports what is already
+	// connected. 0 = not yet, or unloaded for sleep: nothing that arrives now is worth keeping.
+	uint64_t     announcedAbs {0};
 	uint32_t     fwMode {0xff};
 	uint32_t     fwStsSeen {0};         // last FW_STS / OUTMAIL_CMD read while the NHI was known awake;
 	uint32_t     outmailSeen {0};       // publishing never touches MMIO itself
@@ -301,6 +359,10 @@ struct State {
 	uint32_t      icmReqLen {0};
 	uint8_t       icmResp[kMaxPacket];
 	uint32_t      icmRespLen {0};
+	// The carrier can also be one real config access to the host router (carrierPdf READ / WRITE). It goes
+	// around the shadow, so it is only used for what the ICM is known to need. icmRespReady = answered.
+	uint8_t       carrierPdf {PDF_ICM_CMD};
+	uint32_t      carrierAddr {0}, carrierValue {0};
 
 	// translation state (touched on Apple's control-path work loop)
 	IOSimpleLock *lock {nullptr};
@@ -310,6 +372,9 @@ struct State {
 	uint64_t     inflightRoute {0};
 	uint32_t     inflightAddr {0};      // Apple's address dword, with the port it asked for
 	bool         inflightIsRead {false};
+	bool         inflightWasPort0 {false};  // sent to hostAdapter instead: the answer has to say port 0 again
+	uint32_t     hostAdapter {0};       // the NHI's adapter number, as the host router names it in its answers
+	uint32_t     errorsToLog {0};       // refused config requests still worth a line since the last peer came
 
 	// diagnostics
 	bool         diag {false};              // -tbxdiag: logging-only hooks and per-write log lines (0.1.0-pre.9: off by default)
@@ -350,9 +415,13 @@ void eepromNoteCap(Eeprom *e, uint32_t cap);
 void eepromDisarm(uint32_t link, uint32_t depth);   // devices at or below this ICM link/depth are gone
 void eepromDisarmAll();
 uint8_t *packetBytes(IOMemoryDescriptor *md);
+void swallowRequest(ConfigCommand *cmd, TxCommand *tx, uint8_t *buf, uint32_t len, uint64_t route, uint8_t pdf, PendingKind kind);
+void sealPacket(uint8_t *buf, uint32_t bodyBytes);
+bool rxCrcOk(const uint8_t *buf, uint32_t len);
 
 // tbx_icm.cpp
 bool initIcm();
+uint32_t nhiCaps();                                 // REG_CAPS, all ones without a mapping; NHI must be awake
 void noteController(Controller *ctrl);
 void controllerStarting(Controller *ctrl);
 bool ensureIcmReady(const char *why);
@@ -365,6 +434,26 @@ void scheduleKick(uint32_t delayMs);
 void schedulePublish();
 void keepCommandTimeout(ConfigCommand *cmd);        // right after a command was initialized, still idle
 bool rootRetryAllowed(uint32_t done, uint64_t startAbs);   // createRootSwitch retries: count and time budget
+IOReturn icmApproveXDomain(const IcmFrApproveXDomain *rq);  // thread context, never with the controller gate held
+IOReturn icmDisconnectXDomain(uint32_t connector);          // mailbox only: allowed with the gate held
+IOReturn icmRetrainConnector(uint32_t connector);           // thread context; success = both lanes went off and on
+IOReturn icmAnnounceAgain();                                // thread context; the ICM reports what is connected
+
+// tbx_bridge.cpp
+bool initBridge();
+void bridgeNoteEvent(const uint8_t *wire, uint32_t len);    // RX path, before the event is queued
+uint32_t bridgeNhiAddress(uint8_t *buf, uint32_t len, uint32_t addr);   // route 0 config request; returns its address
+bool bridgeTransmit(ConfigCommand *cmd, TxCommand *tx, uint8_t *buf, uint32_t len, uint8_t pdf, uint64_t route);
+void bridgeReceive(uint8_t *buf, uint32_t len, uint8_t pdf, uint64_t route);
+bool bridgeAnswer(RxCommand *rx, uint8_t *buf, const Pending &p);
+void bridgePathActivated(Path *path);
+void bridgePathDeactivating(Path *path);
+bool bridgeTxFlowControl(bool wanted);                      // what a transmit queue gets when Apple wants this
+bool bridgeBound(TxCommand *cmd, const void *mapper);       // true = nothing to do
+bool bridgeQueueLayoutKnown(const uint8_t *code);           // of dequeueCommand(), before it is hooked
+bool bridgeQueueEmpty(const void *queue);
+void bridgeReset();                                         // the ICM was unloaded
+uint32_t bridgeSummary(bool *approved);                     // peers present, any path approved
 
 } // namespace tbx
 

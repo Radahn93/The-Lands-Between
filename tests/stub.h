@@ -45,7 +45,8 @@ inline void IOLockUnlock(Lock *l) { IOSimpleLockUnlock(l); }
 
 typedef void *thread_call_param_t; typedef void (*thread_call_func_t)(void *, void *);
 struct ThreadCall { thread_call_func_t fn; bool pending; }; typedef ThreadCall *thread_call_t;
-inline thread_call_t thread_call_allocate(thread_call_func_t f, void *) { return new ThreadCall {f, false}; }
+inline std::vector<thread_call_t> gCalls;
+inline thread_call_t thread_call_allocate(thread_call_func_t f, void *) { gCalls.push_back(new ThreadCall {f, false}); return gCalls.back(); }
 inline bool thread_call_enter(thread_call_t c) { c->pending = true; return true; }
 inline bool thread_call_enter_delayed(thread_call_t c, uint64_t) { c->pending = true; return true; }
 

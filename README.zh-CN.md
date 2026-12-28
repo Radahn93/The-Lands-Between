@@ -20,6 +20,7 @@ Intel Alpine Ridge 控制器上，同时控制器的固件连接管理器（ICM�
 - [解决思路](#解决思路)
 - [研发思路](#研发思路)
 - [当前状态](#当前状态)
+- [雷雳网桥（实验）](#雷雳网桥实验)
 - [要求与限制](#要求与限制)
 - [安装](#安装)
 - [启动参数](#启动参数)
@@ -102,9 +103,24 @@ flowchart LR
 |---|---|
 | 机器 | Intel NUC8i5BEK（Bean Canyon），SMBIOS `Macmini8,1` |
 | 控制器 | Alpine Ridge C 2C / JHL6340（NHI `8086:15d9`） |
-| 系统 | 0.2.4 用 macOS 26.7.5（25G450），0.1.0 用 15.8.3（24H241）。两者的 IOThunderboltFamily 都是 9.3.3，AppleThunderboltNHI 都是 7.2.81，但二进制不同 |
+| 系统 | 0.2.4 和 0.3.0 用 macOS 26.7.5（25G450），0.1.0 用 15.8.3（24H241）。两者的 IOThunderboltFamily 都是 9.3.3，AppleThunderboltNHI 都是 7.2.81，但二进制不同 |
 | 引导 | OpenCore + Lilu 1.7.2（[示例配置](examples/README.md#简体中文)） |
 | 设备 | 三星 Portable SSD X5（雷电 3） |
+| 另一台电脑 | 带雷电 3 的 Windows 10 笔记本（0.3.0） |
+
+在 macOS 26.7.5 上验证过 0.3.0，测试时都加了 `-tbxbridge`。"测试构建"是同一天较早的构建，之后的改动只涉及发送速度和重启：
+
+| 测试 | 构建 | 结果 |
+|---|---|---|
+| 接上 Windows 电脑，拔掉再插 | 0.3.0 | 插上后 0.55 s 接通 |
+| 接着 Windows 重启 | 0.3.0 | 开机约 9 s 后自动接通 |
+| 接着 Windows 冷启动 | 测试构建 | 同上 |
+| 接着 Windows 睡眠唤醒 | 0.3.0 | 唤醒后约 1.5 s 恢复 |
+| X5 插入、推出、再插入 | 0.3.0 | 正常，40 Gb/s |
+| X5 读写 8 GB，校验 4 GiB | 0.3.0 | 写 2130、读 2604 MB/s，与 0.2.4 相同；校验一致 |
+| X5 睡眠唤醒、冷启动 | 测试构建 | 正常 |
+
+ICM 命令失败和 CRC 错误都是 0 次。没有测过：不加 `-tbxbridge` 的 0.3.0 真机运行、macOS 15 真机上的 0.3.0、持续几小时的传输。
 
 在 macOS 26.7.5 上验证过 0.2.4，以及它之前的内部构建 0.2.3（0.2.4 只改了建根交换机的重试时长）：
 
@@ -117,7 +133,7 @@ flowchart LR
 
 全程 ICM 命令失败 0 次，CRC 错误 0 次。
 
-在 macOS 15.8.3 上验证过的是 0.1.0。**0.2.4 没有在 macOS 15 真机上运行过**，在那里只有[用户态测试](#从源码编译)覆盖：
+在 macOS 15.8.3 上验证过的是 0.1.0。**0.2.4 和 0.3.0 没有在 macOS 15 真机上运行过**，在那里只有[用户态测试](#从源码编译)覆盖：
 
 - 系统信息显示雷电总线（厂商、设备名、UID、固件版本、端口）和接入的设备。
 - 热插拔（包括睡眠醒来后再插拔），每次变化后苹果的 `Generation` 都能归位。
@@ -137,6 +153,31 @@ flowchart LR
 
 截图里的 UID、Domain UUID 和电脑名称已遮挡。
 
+## 雷雳网桥（实验）
+
+默认关闭。加启动参数 `-tbxbridge` 后，用雷电线直连的两台电脑可以通过 macOS 自带的**雷雳网桥**（`bridge0`）互相访问。
+网络本身由苹果的驱动完成，插件只补上 ICM 掌控时缺的几件事：找到对方、对方用来识别本机的 UUID，以及只有固件才能建立的数据通道。
+原理见 [docs/DESIGN.zh-CN.md](docs/DESIGN.zh-CN.md#11-雷雳网桥)。
+
+只对着**一台 Windows 10 电脑**测过。没有测过另一台 Mac、Linux 电脑，以及同时接两台电脑。
+
+**大包。** macOS 在网桥上默认用 1500 字节的包，Windows → Mac 因此只有 2 Gb/s；Windows 用的是 65522。让 Mac 每次开机自动调大：
+
+```bash
+sudo sh tools/bridge-mtu.sh install      # 只装一个 LaunchDaemon，把 MTU 设成 65518；用 uninstall 卸载
+```
+
+| 实测，MTU 65518，单通道 20 Gb/s | 结果 |
+|---|---|
+| Mac → PC，`iperf3 -P 4` | 10 到 12.6 Gb/s |
+| Mac → PC，Mac 实际送出（UDP 不限速） | 约 15 Gb/s |
+| PC → Mac，`iperf3 -P 4 -w 4M -l 1M` | 8.25 Gb/s，没有丢包 |
+
+已知缺点：发送方向关掉了苹果的端到端流量控制，因为开着时只有约 0.6 Gb/s。对方来不及收时就会丢包：4 条连接同时发给 PC 时，
+有时会有一两条停住几秒，带宽由其余连接用掉。
+
+工具：`tools/peer.py` 显示连接进行到哪一步；`tools/speed.py` 测速，对方只需要 `curl`。
+
 ## 要求与限制
 
 - 只支持 Alpine Ridge NHI：`8086:1575`、`1577`、`15bf`、`15d2`、`15d9`。Titan Ridge 的 `DRIVER_READY` 格式不同，
@@ -146,7 +187,8 @@ flowchart LR
 - 机器上的 PCIe 热插拔要先能通过 ACPI 正常工作，TBICMBridge 不替代它。
 - 没测过：dock、hub、菊花链、接在 Alpine Ridge 主机上的雷电 4 hub、DisplayPort 隧道。串在 dock 后面的设备可能需要把
   "隐藏适配器"的处理扩展到每一级，欢迎提供日志。
-- 不支持：雷电网络、Mac 对 Mac（XDomain）、目标磁盘模式。
+- 雷雳网桥是实验功能，默认关闭（[说明](#雷雳网桥实验)）；两台电脑之间不能合并双通道，所以线路是 20 Gb/s。
+- 不支持：目标磁盘模式。
 
 ## 安装
 
@@ -181,6 +223,10 @@ flowchart LR
 | `-tbxnoallowall` | — | 不发 mailbox `ALLOW_ALL_DEVS` |
 | `-tbxnodefer` | — | 保持苹果原来的睡眠顺序（先 GO2SX 后卸载 ICM） |
 | `-tbxnouuid` | — | 不推导固定的 Domain UUID |
+| `-tbxbridge` | 关 | 与另一台电脑的雷雳网桥（实验）。下面三项只在加了它时有意义 |
+| `-tbxnoretrain` | — | 开机或唤醒时已经接着另一台电脑的，不把通道关开一次 |
+| `-tbxtxe2e` | — | 发送时保留苹果的端到端流量控制（对着测试用的 PC 非常慢） |
+| `tbxfast=` | 3 | 每帧省掉的工作：1 = 重建 DMA 对象，2 = 给空队列上锁；0 = 按苹果的做法 |
 
 ## 诊断
 
@@ -207,7 +253,7 @@ ioreg -l -r -c IOThunderboltController | grep -A60 '"TBICMBridge"'
 （[`.github/workflows/build.yml`](.github/workflows/build.yml)）。
 
 ```bash
-./tests/run.sh                                      # 45 项用户态检查，不加载 kext
+./tests/run.sh                                      # 171 项用户态检查，不加载 kext
 python3 tools/check26.py <kext 二进制> <BootKC> <Lilu 二进制>   # 对照内核集合核对符号
 ```
 
@@ -221,12 +267,15 @@ TBICMBridge/          kext 源码
   kern_tbx.cpp          Lilu 入口、符号解析、挂钩、启动参数
   tbx_xlate.cpp         发送/接收转译、影子表、包轨迹
   tbx_icm.cpp           NHI MMIO、ICM mailbox 和命令、事件、睡眠、IORegistry 状态
+  tbx_bridge.cpp        雷雳网桥（-tbxbridge）
   tbx.hpp, tbx_protocol.hpp   状态定义和雷电 / ICM 协议定义
   Info.plist
 build.sh              命令行编译（不需要 Xcode 工程）
 tests/                用户态检查（run.sh）
 tools/                collect.sh（收集报告）、tbxtrace.py（轨迹解码）、kcextract.py / kcinfo.py（内核集合工具）、
                       check26.py（对照某个 macOS 版本核对符号）
+                      网桥：peer.py（状态）、speed.py（测速）、bridge-mtu.sh（每次开机设置大包）、
+                      xdtrace.py / ringtrace.py / cpuprofile.py（苹果的跟踪点、收发环占用、内核采样，需要 sudo）
 docs/                 DEVELOPMENT（研发过程）、DESIGN（技术参考），中英两版
 examples/             OpenCore 配置片段和测试机的 config.plist（已去掉机器标识）
 ```
@@ -242,7 +291,8 @@ examples/             OpenCore 配置片段和测试机的 config.plist（已去
 - 由 [Radahn93](https://github.com/Radahn93) 与 Anthropic 的 AI 模型 Claude 合作完成：Radahn93 确定方向，并在真机上测试每一个版本；
   Claude 负责逆向分析、编写代码和文档，以及代码审计。
 - acidanthera 的 [Lilu](https://github.com/acidanthera/Lilu) 和 [MacKernelSDK](https://github.com/acidanthera/MacKernelSDK)。
-- Linux `drivers/thunderbolt` 的 ICM 驱动，作为协议参考（没有复制代码）。
+- Linux `drivers/thunderbolt` 的 ICM 驱动和 `drivers/net/thunderbolt`，作为协议参考（没有复制代码）。
+- [OpenUSB4](https://github.com/yuanshuai2017/OpenUSB4)：对照过它在同款 NUC 上的联网说明（没有复制代码）。
 - "只做转译"的思路受 nullmoth 的 nvidia-macos-driver 启发。
 
 ## 许可

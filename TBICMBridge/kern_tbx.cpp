@@ -23,6 +23,8 @@
 //   0xffffff8002a2e3c8  IOThunderboltController::systemWillShutdown(unsigned)          optional
 //   0xffffff8002af796c  IOThunderboltEEPROM::setRouteString(unsigned long long)        optional
 //   0xffffff8002af781e  IOThunderboltEEPROM::setCapabilityOffset(unsigned)             optional
+//   0xffffff8002a94972  IOThunderboltPath::activateSynchronous()                       -tbxbridge
+//                       IOThunderboltPath::deactivateSynchronous()                     -tbxbridge
 //
 
 #include <Headers/plugin_start.hpp>
@@ -346,6 +348,37 @@ static void wrapEepromSetCap(Eeprom *e, uint32_t cap) {    // void in IOThunderb
 	FunctionCast(wrapEepromSetCap, g.org.eepromSetCap)(e, cap);
 }
 
+// Thunderbolt networking (0.3.0, -tbxbridge): AppleThunderboltIP brings its two paths up and down with
+// these. Apple's own hop entry writes still run and stay in the shadow; see tbx_bridge.cpp.
+static IOReturn wrapPathActivateSync(Path *path) {
+	IOReturn r = FunctionCast(wrapPathActivateSync, g.org.pathActivateSync)(path);
+	if (r == kIOReturnSuccess && g.hooksReady && g.bridge)
+		bridgePathActivated(path);
+	return r;
+}
+
+static IOReturn wrapPathDeactivateSync(Path *path) {
+	if (g.hooksReady && g.bridge)
+		bridgePathDeactivating(path);
+	return FunctionCast(wrapPathDeactivateSync, g.org.pathDeactivateSync)(path);
+}
+
+// Called while the queue is set up, before its ring exists. The receive queue has a function of its own.
+static IOReturn wrapTxQueueE2E(void *queue, bool enable) {
+	if (g.hooksReady && g.bridge)
+		enable = bridgeTxFlowControl(enable);
+	return FunctionCast(wrapTxQueueE2E, g.org.txQueueE2E)(queue, enable);
+}
+
+// Several times per frame, on the thread that sends. A smart pointer to a mapper is passed like a plain one.
+static IOReturn wrapTxBindToMapper(TxCommand *cmd, void *mapper) {
+	return bridgeBound(cmd, mapper) ? kIOReturnSuccess : FunctionCast(wrapTxBindToMapper, g.org.txBindToMapper)(cmd, mapper);
+}
+
+static void *wrapQueueDequeue(void *queue) {
+	return bridgeQueueEmpty(queue) ? nullptr : FunctionCast(wrapQueueDequeue, g.org.queueDequeue)(queue);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Diagnostics (logging only; every wrapper calls the original unchanged)
 // ---------------------------------------------------------------------------------------------
@@ -587,6 +620,26 @@ static bool solveApple(KernelPatcher &patcher, size_t index) {
 	return ok;
 }
 
+// Everything or nothing: half a bridge would leave Apple with paths that carry no data.
+static bool solveBridge(KernelPatcher &patcher, size_t index) {
+	AppleFns &f = g.fn;
+	bool ok = true;
+	ok &= solve(patcher, index, "__ZN27IOThunderboltReceiveCommand6setEOFEh", f.rxSetEOF);
+	ok &= solve(patcher, index, "__ZN27IOThunderboltReceiveCommand17setReceivedLengthEy", f.rxSetRecvLength);
+	ok &= solve(patcher, index, "__ZN23IOThunderboltController12getLocalNodeEv", f.ctrlGetLocalNode);
+	ok &= solve(patcher, index, "__ZN22IOThunderboltLocalNode13getDomainUUIDEPh", f.nodeGetDomainUUID);
+	ok &= solve(patcher, index, "__ZN23IOThunderboltController10getNHIPortEv", f.ctrlGetNHIPort);
+	ok &= solve(patcher, index, "__ZN17IOThunderboltPath13getSourcePortEv", f.pathGetSrcPort);
+	ok &= solve(patcher, index, "__ZN17IOThunderboltPath18getDestinationPortEv", f.pathGetDstPort);
+	ok &= solve(patcher, index, "__ZN17IOThunderboltPath23getAllocatedSourceHopIDEv", f.pathGetSrcHop);
+	ok &= solve(patcher, index, "__ZN17IOThunderboltPath28getAllocatedDestinationHopIDEv", f.pathGetDstHop);
+	ok &= solve(patcher, index, "__ZN17IOThunderboltPort14getRouteStringEv", f.portGetRoute);
+	ok &= solve(patcher, index, "__ZN17IOThunderboltPort13getPortNumberEv", f.portGetNumber);
+	ok &= solve(patcher, index, "__ZN17IOThunderboltPort13getMaxInHopIDEv", f.portGetMaxInHop);
+	ok &= solve(patcher, index, "__ZN17IOThunderboltPort13setMaxInHopIDEt", f.portSetMaxInHop);
+	return ok;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Kext load callback
 // ---------------------------------------------------------------------------------------------
@@ -689,6 +742,40 @@ static void onIOTBFLoaded(void *, KernelPatcher &patcher, size_t index, mach_vm_
 			patcher.clearError();
 		}
 	}
+	if (g.bridge) {
+		KernelPatcher::RouteRequest path[] {
+			{"__ZN17IOThunderboltPath19activateSynchronousEv", wrapPathActivateSync, g.org.pathActivateSync},
+			{"__ZN17IOThunderboltPath21deactivateSynchronousEv", wrapPathDeactivateSync, g.org.pathDeactivateSync},
+		};
+		bool ok = g.mode != 0 && initBridge() && solveBridge(patcher, index);
+		if (ok && !patcher.routeMultiple(index, path, arrsize(path), address, size)) {
+			TBXLOG("path hooks not routed (err %d)", static_cast<int>(patcher.getError()));
+			patcher.clearError();
+			ok = false;
+		}
+		g.bridge = ok;                 // wrappers that did get routed pass through without it
+		KernelPatcher::RouteRequest e2e {"__ZN26IOThunderboltTransmitQueue20enableE2EFlowControlEb", wrapTxQueueE2E, g.org.txQueueE2E};
+		if (ok && !g.bridgeTxE2E && !patcher.routeMultiple(index, &e2e, 1, address, size)) {
+			TBXLOG("flow control hook not routed (err %d): sending will be slow", static_cast<int>(patcher.getError()));
+			patcher.clearError();
+		}
+		if (ok) {
+			// None of these is needed for the network to work.
+			g.fn.txGetDMACommand = reinterpret_cast<decltype(g.fn.txGetDMACommand)>(patcher.solveSymbol(index, "__ZN28IOThunderboltTransmitCommand13getDMACommandEv"));
+			patcher.clearError();
+			KernelPatcher::RouteRequest bind {"__ZN28IOThunderboltTransmitCommand12bindToMapperE11OSSharedPtrI8IOMapperE", wrapTxBindToMapper, g.org.txBindToMapper};
+			if (g.fn.txGetDMACommand)
+				routeEach(patcher, index, address, size, &bind, 1);
+			auto code = reinterpret_cast<const uint8_t *>(patcher.solveSymbol(index, "__ZN25IOThunderboltCommandQueue14dequeueCommandEv"));
+			patcher.clearError();
+			KernelPatcher::RouteRequest queue {"__ZN25IOThunderboltCommandQueue14dequeueCommandEv", wrapQueueDequeue, g.org.queueDequeue};
+			if (bridgeQueueLayoutKnown(code))
+				routeEach(patcher, index, address, size, &queue, 1);
+			else
+				logLine("hook %s left out: unknown code", queue.symbol);
+		}
+		TBXLOG("Thunderbolt networking (-tbxbridge, experimental): %s", ok ? "on" : "not available, off");
+	}
 	if (g.diag) {
 		g.kcSlide = (uint64_t)g.fn.cpCompleteCommand -
 		            (getKernelVersion() >= KernelVersion::Tahoe ? kUnslidCompleteCommand25G450 : kUnslidCompleteCommand24H241);
@@ -741,6 +828,11 @@ void tbx::readConfiguration() {
 	g.diag = checkKernelArgument("-tbxdiag") && !checkKernelArgument("-tbxnodiag");
 	g.deferGo2Sx = !checkKernelArgument("-tbxnodefer");
 	g.fixDomainUuid = !checkKernelArgument("-tbxnouuid");
+	g.bridge = checkKernelArgument("-tbxbridge");
+	g.bridgeRetrain = !checkKernelArgument("-tbxnoretrain");
+	g.bridgeTxE2E = checkKernelArgument("-tbxtxe2e");
+	if (PE_parse_boot_argn("tbxfast", &v, sizeof(v)))
+		g.bridgeFast = v & FastAll;
 	uint64_t m = 0;
 	if (PE_parse_boot_argn("tbxhide", &m, sizeof(m)))
 		g.hideOverride = m;

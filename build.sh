@@ -15,7 +15,7 @@ cd "$(dirname "$0")"
 
 PRODUCT=TBICMBridge
 BUNDLE_ID=org.tbx.TBICMBridge
-VERSION=0.2.4
+VERSION=0.3.0
 LILU_TAG=${LILU_TAG:-1.7.2}
 CONFIG=${1:-release}
 
@@ -61,7 +61,7 @@ COMMON=(
 [ "$CONFIG" = debug ] && COMMON+=(-DDEBUG=1)
 
 echo "== compile ($CONFIG), Lilu headers: $LILU_INC"
-for f in "$SRC"/kern_tbx.cpp "$SRC"/tbx_xlate.cpp "$SRC"/tbx_icm.cpp "$PLUGIN_START"; do
+for f in "$SRC"/kern_tbx.cpp "$SRC"/tbx_xlate.cpp "$SRC"/tbx_icm.cpp "$SRC"/tbx_bridge.cpp "$PLUGIN_START"; do
   $CXX -x c++ -std=c++17 "${COMMON[@]}" -c "$f" -o "$OBJ/$(basename "$f" .cpp).o"
 done
 

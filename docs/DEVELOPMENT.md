@@ -230,7 +230,9 @@ and captured with `tools/collect.sh`.
 | 12 | 0.2.3 | cold boot on 26.7.5 with the device attached: root switch only on the 4th of 5 retries | the connection manager's own read command still waits 50 ms per try (see 9.5) | 0.2.4: retry by time |
 | 13 | 0.2.4 | the same cold boot: 4th retry again, now with 2.4 s to spend; device listed at 40 Gb/s; a boot without a device is normal too | – | release |
 
-Rounds 1–10 ran on macOS 15.8.3, rounds 11–13 on macOS 26.7.5. 0.2.2 (the audit fixes alone) and 0.2.3 are internal
+Rounds 14–21 are about networking: see [9.6](#96-thunderbolt-networking-rounds-1421).
+
+Rounds 1–10 ran on macOS 15.8.3, rounds 11–21 on macOS 26.7.5. 0.2.2 (the audit fixes alone) and 0.2.3 are internal
 builds; 0.2.2 was never booted by itself, so its fixes had their first hardware test in round 11.
 
 ### 9.1 What the shadow actually caught (round 5)
@@ -299,6 +301,33 @@ before `poweredStart`, when it is not yet known that the ICM is running, so that
 the very command that reads the root router. Five retries were then worth about 1.2 s instead of 2.4 s, and
 the root switch appeared 805 ms after `DRIVER_READY`. Retrying by time gives macOS 26 the same margin as macOS 15.
 
+### 9.6 Thunderbolt networking (rounds 14–21)
+
+The other computer was a Windows 10 notebook. All builds are test builds of 0.3.0; the last one is the release.
+
+| Round | What was observed | Cause | Change |
+|---|---|---|---|
+| 14 | both computers find each other, but every login of the peer fails with `0xe00002bc` | the NHI port's highest HopID is 0: the DROM marks adapter 5 as disabled, so Apple never reads it | set the limit from the NHI's ring count |
+| 15 | our own login never completes, although the peer accepts it | for the same reason Apple addresses the NHI as port 0, where there is nothing | fill in the number the router uses for itself |
+| 16 | Apple times out on exactly these requests | Apple compares the port in the answer, which now said 5 | put port 0 back into the answer |
+| 17 | network up, but only 75 MB/s to the PC | end-to-end flow control on the transmit ring lets about 20,000 frames/s through | off for sending |
+| 18 | 11 Gb/s to the PC; re-plug, sleep, cold boot and the X5 are fine | – | – |
+| 19 | no gain from a guess about Apple's register reads; after a restart the link stays down | the firmware does not mark an old connection after a restart, only after a power-off | at boot, reset the lanes with or without the mark |
+| 20 | restart works; four shortcuts, switched while data was flowing: 11.9 → 15.3 Gb/s | two of the four carry the whole gain | keep those two |
+| 21 | the release: link after restart, re-plug and sleep, X5 speed and checksum | – | release |
+
+Finding the limit of the sending side took several wrong turns, which is why the steps are listed:
+
+- A slow PC, `curl` and packet loss were each suspected first. Thirteen times fewer losses changed the speed by 4 %.
+- An unlimited UDP stream does not wait for the other side. The send queue stood full and 11.8 Gb/s left the Mac, so the
+  limit was here.
+- Packets of 8100 and 8300 bytes need two and three frames. The speed dropped by a quarter: the cost is per frame.
+- Apple's trace points (`tools/ringtrace.py`) showed the transmit ring almost empty: the controller waited for the CPU.
+- What exactly the CPU did was then guessed, wrongly (round 19). Kernel samples (`tools/cpuprofile.py`) gave the answer at once:
+  copying 26 %, queue locks 17 %, looking for an IOMMU mapper 12 %, rebuilding the DMA object 12 %.
+- Remembering the missing mapper looked as good as the others in the samples and gained nothing when measured, so it is
+  not in the release.
+
 ## 10. Audits
 
 **Audit 1 (pre.9)**: every source file re-read line by line. No crash or hardware write leak was found;
@@ -347,7 +376,7 @@ default so a normal user gets only counters and the lifecycle log.
   Information output, `lateSleep took … ms` in the system log.
 - **Symbols.** Every build lists its undefined symbols; each was matched against the exports of the
   kernel, Lilu and IOPCIFamily. 0.1.0 uses exactly the same 338 external symbols as the
-  hardware-tested pre.8; 0.2.4 adds two (`IOLockTryLock`, `version_major`).
+  hardware-tested pre.8; 0.2.4 adds two (`IOLockTryLock`, `version_major`), 0.3.0 one more (`memcmp`).
 - **Reproducible builds.** Two builds of the same source differ only in the linker-generated
   `LC_UUID`.
 - **Version rules.** `build.sh` fails if `OSBundleCompatibleVersion` exceeds `CFBundleVersion`, the
@@ -366,13 +395,17 @@ default so a normal user gets only counters and the lifecycle log.
 - Anything derived from hardware identifiers and shown to the user must not be reversible.
 - Log what is let through, not only what is blocked: an exception that is only counted hides its own mistakes.
 - The same version number does not mean the same binary. Compare the code on every macOS release.
+- Measure where the time goes before changing anything, and measure every change by itself.
+- Code that never runs on Apple's hardware is untested code: "no IOMMU" was such a case.
 
 ## 13. Open questions
 
 - Titan Ridge and other controllers: different `DRIVER_READY` layout.
 - Security levels SL2 / SL3 (key-based approval) are not implemented.
 - Docks and daisy chains: the "hidden adapter" fix currently looks only at the host router.
-- XDomain (Thunderbolt networking, Mac-to-Mac) is not translated.
+- Networking has been tested with one Windows PC only. Open: another Mac, Linux, two peers at once, transfers of hours, a peer
+  that logs out by itself, and whether the firmware can bond both lanes between two computers.
+- Without flow control for sending, single connections can stall when several run in parallel to a slower peer.
 - Commands that Apple sends through a router's IECS mailbox are shadowed, not delivered; no side effect
   has been observed, but USB-C power-delivery behaviour is where to look if one appears.
 - When Apple sets a single enable bit in a register full of read-only status bits, those bits stay

@@ -31,6 +31,7 @@
 namespace tbx {
 
 static IOLock *gCarrierLock = nullptr;
+static IOLock *gMailboxLock = nullptr;         // leaf lock: nothing is taken and no gate is needed under it
 
 // ---------------------------------------------------------------------------------------------
 // NHI MMIO
@@ -132,10 +133,10 @@ static bool mapNhi() {
 	return true;
 }
 
+uint32_t nhiCaps() { return g.nhi ? mmioRead(REG_CAPS) : 0xffffffffU; }
+
 // Linux nhi_mailbox_cmd(): 500 ms budget.
-static IOReturn mailbox(uint32_t cmd, uint32_t data) {
-	if (!g.nhi)
-		return kIOReturnNotReady;
+static IOReturn mailboxLocked(uint32_t cmd, uint32_t data) {
 	mmioWrite(REG_INMAIL_DATA, data);
 	uint32_t v = mmioRead(REG_INMAIL_CMD);
 	if (v == 0xffffffffU)
@@ -156,6 +157,16 @@ static IOReturn mailbox(uint32_t cmd, uint32_t data) {
 	if (v & REG_INMAIL_ERROR)
 		return kIOReturnIOError;
 	return kIOReturnSuccess;
+}
+
+// Handshake and sleep use the mailbox under icmLock, taking down a network path does not (0.3.0).
+static IOReturn mailbox(uint32_t cmd, uint32_t data) {
+	if (!g.nhi || !gMailboxLock)
+		return kIOReturnNotReady;
+	IOLockLock(gMailboxLock);
+	IOReturn r = mailboxLocked(cmd, data);
+	IOLockUnlock(gMailboxLock);
+	return r;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -218,7 +229,33 @@ static bool ensureCarrier() {
 	return true;
 }
 
-static IOReturn icmRequest(const void *req, uint32_t reqLen, void *resp, uint32_t respCap, uint32_t *respLen) {
+// Caller holds gCarrierLock and has filled in what the TX hook will send. Returns Apple's status.
+// timeoutUs: per try, 0 = the carrier's normal timeout. The control path carries nothing else meanwhile.
+static int submitCarrier(uint8_t pdf, uint64_t timeoutUs) {
+	g.icmRespLen = 0;
+	g.icmRespReady = false;
+	g.carrierInFlight = false;
+	g.carrierPdf = pdf;
+	g.carrierArmed = true;
+
+	uint64_t normalUs = 0;
+	if (timeoutUs && g.fn.cmdGetTimeout && g.fn.cmdSetTimeout) {
+		normalUs = g.fn.cmdGetTimeout(g.carrier);
+		g.fn.cmdSetTimeout(g.carrier, timeoutUs);
+	}
+
+	int st = g.fn.cmdSubmitSync(g.carrier);
+
+	if (normalUs)
+		g.fn.cmdSetTimeout(g.carrier, normalUs);
+	g.carrierArmed = false;
+	__atomic_store_n(&g.carrierInFlight, false, __ATOMIC_RELEASE);   // a late answer is now stray
+	g.carrierPdf = PDF_ICM_CMD;
+	return st;
+}
+
+static IOReturn icmRequest(const void *req, uint32_t reqLen, void *resp, uint32_t respCap, uint32_t *respLen,
+                           uint64_t timeoutUs = 0) {
 	if (respLen)
 		*respLen = 0;
 	if (!gCarrierLock)
@@ -239,15 +276,7 @@ static IOReturn icmRequest(const void *req, uint32_t reqLen, void *resp, uint32_
 		bzero(g.icmReq, sizeof(g.icmReq));
 		memcpy(g.icmReq, req, reqLen);
 		g.icmReqLen = n;
-		g.icmRespLen = 0;
-		g.icmRespReady = false;
-		g.carrierInFlight = false;
-		g.carrierArmed = true;
-
-		int st = g.fn.cmdSubmitSync(g.carrier);
-
-		g.carrierArmed = false;
-		__atomic_store_n(&g.carrierInFlight, false, __ATOMIC_RELEASE);   // a late ICM_RESP is now stray
+		int st = submitCarrier(PDF_ICM_CMD, timeoutUs);
 		g.stats.icmCommands++;
 
 		const IcmHdr *qh = static_cast<const IcmHdr *>(req);
@@ -465,6 +494,7 @@ bool ensureIcmReady(const char *why) {
 		rq.hdr.code = ICM_DRIVER_READY;
 		IcmArDriverReadyResp rp {};
 		uint32_t rl = 0;
+		g.announcedAbs = mach_absolute_time();
 		IOReturn r = icmRequest(&rq, sizeof(rq), &rp, sizeof(rp), &rl);
 		if (overtaken()) {
 			// Whatever came back belongs to the time before the transition: handshake again after wake.
@@ -538,6 +568,8 @@ void icmBeforeSleep() {
 	shadowClear(false);
 	pendingClear();
 	eepromDisarmAll();
+	g.announcedAbs = 0;
+	bridgeReset();
 	g.goingDown = false;
 	if (g.mode)
 		scheduleKick(15000);
@@ -574,6 +606,8 @@ void queueIcmEvent(const uint8_t *wire, uint32_t len) {
 		uint32_t li = n >= sizeof(IcmFrEventDeviceDisconnected) ? rdBE(wire + 4) >> 16 : 0;
 		eepromDisarm(li & ICM_LINK_INFO_LINK_MASK, (li & ICM_LINK_INFO_DEPTH_MASK) >> ICM_LINK_INFO_DEPTH_SHIFT);
 	}
+	if (g.bridge)
+		bridgeNoteEvent(wire, n);                   // same reason: known before Apple is told to rescan
 	IOSimpleLockLock(g.lock);
 	IcmEvent &ev = g.events[g.evHead % kEventSlots];
 	for (uint32_t i = 0; i < n; i += 4)
@@ -609,6 +643,103 @@ static void approveDevice(const IcmFrEventDeviceConnected *e) {
 	IOReturn r = icmRequest(&rq, sizeof(rq), &rp, sizeof(rp), &rl);
 	g.stats.approvals++;
 	TBXLOG("approve device key %u id %u -> 0x%x", e->connection_key, e->connection_id, r);
+}
+
+// Linux icm_fr_approve_xdomain_paths(): the firmware connects the two NHI rings to the cable.
+static constexpr uint64_t kXdApproveTimeoutUs = 1000000;
+
+IOReturn icmApproveXDomain(const IcmFrApproveXDomain *rq) {
+	if (g.icmState != IcmState::Ready)
+		return kIOReturnNotReady;
+	IcmFrApproveXDomain rp {};
+	uint32_t rl = 0;
+	return icmRequest(rq, sizeof(*rq), &rp, sizeof(rp), &rl, kXdApproveTimeoutUs);
+}
+
+// Linux icm_fr_disconnect_xdomain_paths(): both steps through the mailbox, no control packet.
+IOReturn icmDisconnectXDomain(uint32_t connector) {
+	if (g.icmState != IcmState::Ready || g.goingDown || g.shutdown)
+		return kIOReturnNotReady;             // unloaded: the firmware has already dropped the path
+	const uint32_t cmd = connector ? NHI_MAILBOX_DISCONNECT_PB : NHI_MAILBOX_DISCONNECT_PA;
+	IOReturn r1 = mailbox(cmd, 1);
+	IOSleep(1);
+	IOReturn r2 = mailbox(cmd, 2);
+	return r1 ? r1 : r2;
+}
+
+// One dword of a host adapter's config space, straight to the hardware.
+static IOReturn hostPort(bool write, uint32_t port, uint32_t offset, uint32_t *value) {
+	if (!gCarrierLock)
+		return kIOReturnNotReady;
+	IOLockLock(gCarrierLock);
+	IOReturn ret = kIOReturnNotReady;
+	if (!g.goingDown && !g.shutdown && ensureCarrier()) {
+		g.carrierAddr = Addr {offset, 1, port, CFG_PORT, 0}.encode();
+		g.carrierValue = write ? *value : 0;
+		int st = submitCarrier(write ? PDF_WRITE : PDF_READ, 0);
+		ret = g.icmRespReady ? kIOReturnSuccess : st ? st : kIOReturnNotResponding;
+		if (ret == kIOReturnSuccess && !write)
+			*value = g.carrierValue;
+	}
+	IOLockUnlock(gCarrierLock);
+	return ret;
+}
+
+// Linux icm_reset_phy_port(): both lanes off and on again, as if the cable had been pulled for a moment.
+// Only when both are up. Linux gives up at the first error; here lanes that may be off are switched on again
+// in any case, because a connector left off would stay dead until the next power cycle.
+IOReturn icmRetrainConnector(uint32_t connector) {
+	const uint32_t port[2] {2 * connector + 1, 2 * connector + 2};
+	uint32_t was[2] {};
+	for (int i = 0; i < 2; i++) {
+		IOReturn r = kIOReturnNotReady;
+		for (int t = 0; t < 5 && r != kIOReturnSuccess && !g.shutdown; t++) {
+			if (t)
+				IOSleep(100);                 // the firmware may still be busy with the boot devices
+			r = hostPort(false, port[i], kLaneCs1, &was[i]);
+		}
+		if (r != kIOReturnSuccess)
+			return r;
+	}
+	if (laneState(was[0]) != kLaneUp || laneState(was[1]) != kLaneUp) {
+		TBXLOG("connector %u: lanes 0x%08x 0x%08x not both up, left alone", connector, was[0], was[1]);
+		return kIOReturnNotReady;
+	}
+
+	IOReturn ret = kIOReturnSuccess;
+	for (int i = 0; i < 2 && ret == kIOReturnSuccess; i++) {
+		uint32_t v = was[i] | kLaneCs1Disable;
+		ret = hostPort(true, port[i], kLaneCs1, &v);
+	}
+	IOSleep(1);
+	for (int i = 0; i < 2; i++) {
+		IOReturn on = kIOReturnNotReady;
+		for (int t = 0; t < 20 && on != kIOReturnSuccess && !g.shutdown; t++) {
+			if (t)
+				IOSleep(100);
+			uint32_t v = was[i];
+			if (hostPort(false, port[i], kLaneCs1, &v) != kIOReturnSuccess)
+				v = was[i];
+			v &= ~kLaneCs1Disable;
+			on = hostPort(true, port[i], kLaneCs1, &v);
+		}
+		if (on != kIOReturnSuccess) {
+			TBXLOG("connector %u: lane %u could not be switched on again: 0x%x", connector, port[i], on);
+			ret = on;
+		}
+	}
+	return ret;
+}
+
+// The firmware reports everything that is connected after each DRIVER_READY.
+IOReturn icmAnnounceAgain() {
+	if (g.icmState != IcmState::Ready)
+		return kIOReturnNotReady;
+	IcmDriverReady rq {};
+	rq.hdr.code = ICM_DRIVER_READY;
+	IcmArDriverReadyResp rp {};
+	uint32_t rl = 0;
+	return icmRequest(&rq, sizeof(rq), &rp, sizeof(rp), &rl);
 }
 
 // ICM state as an event should see it. Taking the handshake lock makes an event that arrives right
@@ -657,9 +788,27 @@ static void eventThread(thread_call_param_t, thread_call_param_t) {
 				rescan = true;
 				break;
 			}
-			case ICM_EVENT_XDOMAIN_CONNECTED:
+			case ICM_EVENT_XDOMAIN_CONNECTED: {
+				rescan = true;
+				if (ev.len < sizeof(IcmFrEventXDomainConnected)) {
+					TBXLOG("ICM: XDomain connected (%u bytes)", ev.len);
+					break;
+				}
+				// First four bytes of each UUID, printed as in its text form: enough to compare "we" with
+				// the Domain UUID in System Information.
+				auto e = reinterpret_cast<const IcmFrEventXDomainConnected *>(ev.data);
+				TBXLOG("ICM: XDomain connected link_info 0x%04x route 0x%x:%x peer %08x- (its route 0x%x:%x), we are %08x- to it",
+				       e->link_info, e->local_route_hi, e->local_route_lo, rdBE(e->remote_uuid),
+				       e->remote_route_hi, e->remote_route_lo, rdBE(e->local_uuid));
+				break;
+			}
 			case ICM_EVENT_XDOMAIN_DISCONNECTED:
-				TBXLOG("ICM: XDomain %s", h->code == ICM_EVENT_XDOMAIN_CONNECTED ? "connected" : "disconnected");
+				if (ev.len >= sizeof(IcmFrEventXDomainDisconnected)) {
+					auto e = reinterpret_cast<const IcmFrEventXDomainDisconnected *>(ev.data);
+					TBXLOG("ICM: XDomain disconnected link_info 0x%04x peer %08x-", e->link_info, rdBE(e->remote_uuid));
+				} else {
+					TBXLOG("ICM: XDomain disconnected (%u bytes)", ev.len);
+				}
 				rescan = true;
 				break;
 			case ICM_EVENT_RTD3_VETO:
@@ -799,7 +948,7 @@ static void publishThread(thread_call_param_t, thread_call_param_t) {
 		armPublish(publishPeriod());
 		return;
 	}
-	OSDictionary *d = OSDictionary::withCapacity(52);
+	OSDictionary *d = OSDictionary::withCapacity(64);
 	if (!d) {
 		armPublish(publishPeriod());
 		return;
@@ -854,6 +1003,24 @@ static void publishThread(thread_call_param_t, thread_call_param_t) {
 	setNum(d, "RX CRC Errors", g.stats.rxCrcErrors);
 	setNum(d, "Command Timeouts Restored", g.stats.timeoutsRestored);
 	setNum(d, "Defer GO2SX", g.deferGo2Sx);
+	setNum(d, "Bridge", g.bridge);
+	if (g.bridge) {
+		bool approved = false;
+		setNum(d, "Bridge Peers", bridgeSummary(&approved));
+		setNum(d, "Bridge Path Up", approved);
+		setNum(d, "Bridge Peer Events", g.stats.xdPeers);
+		setNum(d, "Bridge Reads Answered", g.stats.xdReadsAnswered);
+		setNum(d, "Bridge UUIDs Answered", g.stats.xdUuidsAnswered);
+		setNum(d, "Bridge UUID Swaps", g.stats.xdUuidSwaps);
+		setNum(d, "Bridge Bonding Refused", g.stats.xdBondingRefused);
+		setNum(d, "Bridge Paths Approved", g.stats.xdApproved);
+		setNum(d, "Bridge Approve Failures", g.stats.xdApproveFailures);
+		setNum(d, "Bridge Disconnects", g.stats.xdDisconnects);
+		setNum(d, "Bridge Fast Binds", g.stats.xdFastBinds);
+		setNum(d, "Bridge Fast", g.bridgeFast);
+		setNum(d, "Bridge Retrains", g.stats.xdRetrains);
+		setNum(d, "Bridge NHI Port Fixes", g.stats.xdPortFixes);
+	}
 	setNum(d, "Diagnostics", g.diag);
 
 	OSDictionary *tx = OSDictionary::withCapacity(16), *rx = OSDictionary::withCapacity(16);
@@ -941,11 +1108,12 @@ void schedulePublish() {
 bool initIcm() {
 	if (!g.icmLock) g.icmLock = IOLockAlloc();
 	if (!gCarrierLock) gCarrierLock = IOLockAlloc();
+	if (!gMailboxLock) gMailboxLock = IOLockAlloc();
 	if (!g.evCall) g.evCall = thread_call_allocate(eventThread, nullptr);
 	if (!g.rescanCall) g.rescanCall = thread_call_allocate(rescanThread, nullptr);
 	if (!g.publishCall) g.publishCall = thread_call_allocate(publishThread, nullptr);
 	if (!g.kickCall) g.kickCall = thread_call_allocate(kickThread, nullptr);
-	return g.icmLock && gCarrierLock && g.evCall && g.rescanCall && g.publishCall && g.kickCall;
+	return g.icmLock && gCarrierLock && gMailboxLock && g.evCall && g.rescanCall && g.publishCall && g.kickCall;
 }
 
 // Called from IOThunderboltController::poweredStart() hook.

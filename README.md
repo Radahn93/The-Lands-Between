@@ -22,6 +22,7 @@ stays in charge.
 - [The idea: translate, don't take over](#the-idea-translate-dont-take-over)
 - [Development approach](#development-approach)
 - [Status](#status)
+- [Thunderbolt networking (experimental)](#thunderbolt-networking-experimental)
 - [Requirements and limits](#requirements-and-limits)
 - [Install](#install)
 - [Boot arguments](#boot-arguments)
@@ -123,9 +124,26 @@ Technical reference (hook table, translation rules, sleep sequence, boot-time in
 |---|---|
 | Machine | Intel NUC8i5BEK (Bean Canyon), SMBIOS `Macmini8,1` |
 | Controller | Alpine Ridge C 2C / JHL6340 (NHI `8086:15d9`) |
-| macOS | 26.7.5 (25G450) with 0.2.4; 15.8.3 (24H241) with 0.1.0. Both ship IOThunderboltFamily 9.3.3 and AppleThunderboltNHI 7.2.81, but the binaries differ |
+| macOS | 26.7.5 (25G450) with 0.2.4 and 0.3.0; 15.8.3 (24H241) with 0.1.0. Both ship IOThunderboltFamily 9.3.3 and AppleThunderboltNHI 7.2.81, but the binaries differ |
 | Boot loader | OpenCore with Lilu 1.7.2 ([example config](examples/README.md)) |
 | Device | Samsung Portable SSD X5 (Thunderbolt 3) |
+| Other computer | a Windows 10 notebook with Thunderbolt 3 (0.3.0) |
+
+Verified on macOS 26.7.5 with 0.3.0, always with `-tbxbridge` set. "Test build" is a build of the same day whose
+later changes only concern the speed of sending and the restart:
+
+| Test | Build | Result |
+|---|---|---|
+| connect the PC, unplug and plug it in again | 0.3.0 | link up 0.55 s after the plug |
+| restart with the PC connected | 0.3.0 | link up by itself about 9 s after the start |
+| cold boot with the PC connected | test build | the same |
+| sleep / wake with the PC connected | 0.3.0 | link back about 1.5 s after the wake |
+| X5: plug in, eject, plug in again | 0.3.0 | normal, 40 Gb/s |
+| X5: 8 GB written and read, 4 GiB compared by checksum | 0.3.0 | 2130 / 2604 MB/s, as with 0.2.4; checksum matches |
+| X5: sleep / wake, cold boot | test build | normal |
+
+ICM command failures and CRC errors were 0. Not tested: 0.3.0 without `-tbxbridge` on hardware, 0.3.0 on macOS 15
+hardware, transfers of several hours.
 
 Verified on macOS 26.7.5 with 0.2.4 and with 0.2.3, the internal build before it (0.2.4 only changes how
 long root switch creation is retried):
@@ -139,7 +157,7 @@ long root switch creation is retried):
 
 ICM command failures and CRC errors were 0 throughout.
 
-Verified on macOS 15.8.3 with 0.1.0. **0.2.4 has not been run on macOS 15 hardware**; there it is covered
+Verified on macOS 15.8.3 with 0.1.0. **0.2.4 and 0.3.0 have not been run on macOS 15 hardware**; there they are covered
 only by the [user-space tests](#build-from-source):
 
 - System Information shows the Thunderbolt bus (vendor, device name, UID, firmware version, port)
@@ -163,6 +181,35 @@ With no device attached:
 
 UIDs, the Domain UUID and the computer name are masked.
 
+## Thunderbolt networking (experimental)
+
+Off by default. With the boot-arg `-tbxbridge`, two computers joined by a Thunderbolt cable reach each other through
+macOS's own **Thunderbolt Bridge** (`bridge0`). Apple's driver does the networking; the plugin supplies what is missing
+while the ICM is in charge: finding the peer, the UUID the peer knows this computer by, and the data path, which only the
+firmware can set up. How it works is described in [docs/DESIGN.md](docs/DESIGN.md#11-thunderbolt-networking).
+
+It has been tested against **one Windows 10 PC**. Another Mac, a Linux computer and two peers at once are untested.
+
+**Large packets.** macOS uses 1500-byte packets on the bridge, which held Windows → Mac at 2 Gb/s. Windows uses 65522.
+To raise the Mac's side at every start:
+
+```bash
+sudo sh tools/bridge-mtu.sh install      # one LaunchDaemon, sets MTU 65518; "uninstall" removes it
+```
+
+| Measured with MTU 65518, one 20 Gb/s lane | Result |
+|---|---|
+| Mac → PC, `iperf3 -P 4` | 10 to 12.6 Gb/s |
+| Mac → PC, what leaves the Mac (UDP without limit) | about 15 Gb/s |
+| PC → Mac, `iperf3 -P 4 -w 4M -l 1M` | 8.25 Gb/s, no loss |
+
+Known weakness: Apple's end-to-end flow control is switched off for sending, because with it only about 0.6 Gb/s got
+through. A peer that cannot keep up therefore loses packets. With four parallel connections to the PC, one or two
+sometimes stood still for seconds while the others used the bandwidth.
+
+Tools: `tools/peer.py` shows how far the connection got, `tools/speed.py` measures with nothing but `curl` on the other
+side.
+
 ## Requirements and limits
 
 - Alpine Ridge NHI only: `8086:1575`, `1577`, `15bf`, `15d2`, `15d9`. Titan Ridge uses a different
@@ -175,7 +222,9 @@ UIDs, the Domain UUID and the computer name are masked.
 - Not tested: docks, hubs, daisy chains, Thunderbolt 4 hubs on an Alpine Ridge host, DisplayPort
   tunnels. A device chained behind a dock may need the "hidden adapter" handling extended to each
   level; logs are welcome.
-- Not supported: Thunderbolt networking / Mac-to-Mac (XDomain), Target Disk Mode.
+- Thunderbolt networking is experimental and off by default ([details](#thunderbolt-networking-experimental)); lane
+  bonding between two computers is not available, so the link runs at 20 Gb/s.
+- Not supported: Target Disk Mode.
 
 ## Install
 
@@ -211,6 +260,10 @@ the plugin does not start in Safe Mode. To remove it, delete the `Kernel → Add
 | `-tbxnoallowall` | – | do not send the `ALLOW_ALL_DEVS` mailbox command |
 | `-tbxnodefer` | – | keep Apple's original sleep order (GO2SX before the ICM is unloaded) |
 | `-tbxnouuid` | – | do not derive a stable Domain UUID |
+| `-tbxbridge` | off | Thunderbolt networking with another computer (experimental). The three below only matter with it |
+| `-tbxnoretrain` | – | do not switch the lanes off and on once when another computer was already connected at boot or wake |
+| `-tbxtxe2e` | – | keep Apple's end-to-end flow control for sending (very slow with the tested PC) |
+| `tbxfast=` | 3 | work per frame that is left out: 1 = rebuilding the DMA object, 2 = locking empty queues; 0 = as Apple does it |
 
 ## Diagnostics
 
@@ -239,7 +292,7 @@ GitHub Actions builds every push and attaches the zip to a release when a `v*` t
 ([`.github/workflows/build.yml`](.github/workflows/build.yml)).
 
 ```bash
-./tests/run.sh                                      # 45 checks in user space, no kext is loaded
+./tests/run.sh                                      # 171 checks in user space, no kext is loaded
 python3 tools/check26.py <kext binary> <BootKC> <Lilu binary>   # symbols against a kernel collection
 ```
 
@@ -255,12 +308,15 @@ TBICMBridge/          kext sources
   kern_tbx.cpp          Lilu entry, symbol resolution, hooks, boot-args
   tbx_xlate.cpp         TX/RX translation, shadow table, packet trace
   tbx_icm.cpp           NHI MMIO, ICM mailbox and commands, events, sleep, IORegistry status
+  tbx_bridge.cpp        Thunderbolt networking (-tbxbridge)
   tbx.hpp, tbx_protocol.hpp   state and Thunderbolt / ICM protocol definitions
   Info.plist
 build.sh              command-line build (no Xcode project)
 tests/                user-space checks (run.sh)
 tools/                collect.sh (report), tbxtrace.py (trace decoder), kcextract.py / kcinfo.py (kernel collection tools),
                       check26.py (symbol check against a macOS build)
+                      networking: peer.py (state), speed.py (speed test), bridge-mtu.sh (large packets at every start),
+                      xdtrace.py / ringtrace.py / cpuprofile.py (Apple's trace points, ring use, kernel profile; need sudo)
 docs/                 DEVELOPMENT (how it was built), DESIGN (technical reference), English and Chinese
 examples/             OpenCore snippet and the test machine's config.plist (identifiers removed)
 ```
@@ -278,7 +334,9 @@ Chinese. Please read [CONTRIBUTING.md](CONTRIBUTING.md) first. Security issues g
   Radahn93 set the direction and tested every build on real hardware; Claude did the reverse
   engineering, wrote the code and the documentation, and ran the audits.
 - [Lilu](https://github.com/acidanthera/Lilu) and [MacKernelSDK](https://github.com/acidanthera/MacKernelSDK) by acidanthera.
-- The Linux `drivers/thunderbolt` ICM driver, used as the protocol reference (no code copied).
+- The Linux `drivers/thunderbolt` ICM driver and `drivers/net/thunderbolt`, used as the protocol reference (no code copied).
+- [OpenUSB4](https://github.com/yuanshuai2017/OpenUSB4), whose notes on networking with the same NUC were compared with
+  ours (no code copied).
 - The idea of a translation-only kext was inspired by nullmoth's nvidia-macos-driver.
 
 ## License

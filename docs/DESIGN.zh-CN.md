@@ -42,6 +42,9 @@ Lilu 报告 kext 加载后，所有函数按符号名解析。核心钩子有一
 | IOThunderboltFamily | `IOThunderboltController::start` | 可选 | 提供固定的 Domain UUID |
 | IOThunderboltFamily | `IOThunderboltConfigCommand::initWithController` | 可选 | 在 macOS 26 上保持 100 ms 的命令超时 |
 | AppleThunderboltNHI | `AppleThunderboltNHIType3::lateSleep / signalGo2Sx / waitForOk2Go2Sx` | 全装或全不装 | ICM 卸载前压住 GO2SX |
+| IOThunderboltFamily | `IOThunderboltPath::activateSynchronous / deactivateSynchronous` | 仅 `-tbxbridge` | 得到网络路径，交给 ICM |
+| IOThunderboltFamily | `IOThunderboltTransmitQueue::enableE2EFlowControl` | 仅 `-tbxbridge` | 发送时不用端到端流量控制 |
+| IOThunderboltFamily | `IOThunderboltTransmitCommand::bindToMapper`（macOS 26）、`IOThunderboltCommandQueue::dequeueCommand` | 仅 `-tbxbridge` | 省掉每帧的无用工作 |
 | 两者 | 扫描计数、`Controller::sleep`、NHI / HAL 睡眠各步 | 仅 `-tbxdiag` | 只记录，不改行为 |
 
 只调用、不挂钩的苹果函数包括 `IOThunderboltControlPath::completeCommand`、收发命令的访问函数、`IOThunderboltConfigReadCommand`
@@ -150,7 +153,7 @@ ICM 约需要 0.8 s。每次重试前，把 NHI 端口（由 `getNHIPort()` 取�
 
 ## 8. 安全措施
 
-- 一律按符号名解析；转译路径不用结构体偏移。
+- 一律按符号名解析；转译路径不用结构体偏移。0.3.0 唯一的例外是命令队列的链表头（第 11 节）：只有所属函数的机器码吻合时才使用。
 - 核心符号缺失、内存分配失败或挂钩失败：记一行日志，保持不启用。
 - NHI 不是 Alpine Ridge、ICM 未启用或不在 CM 模式：不握手。只要 `ICM_EN` 置位，或本次开机见过它置位，就保持转译。
   除了 EEPROM 控制寄存器（第 3 节），苹果的写不会到达 ICM 管理的路由器。
@@ -192,5 +195,37 @@ ICM 约需要 0.8 s。每次重试前，把 NHI 端口（由 `getNHIPort()` 取�
 | `GO2SX Deferred`、`Defer GO2SX` | 睡眠顺序 |
 | `Root Switch Retries` | 开机重试 |
 | `Command Timeouts Restored` | 恢复成 100 ms 的命令数：macOS 26 上大于 0，macOS 15 上为 0 |
+| `Bridge`、`Bridge Peers`、`Bridge Path Up`、`Bridge Fast` | 网桥：是否开启、ICM 报告的电脑数、数据通道是否已批准、`tbxfast` |
+| 其余 `Bridge …`（仅 `-tbxbridge`） | 网桥计数：事件、代答、UUID 转换、批准、拆除、通道重置、省掉的绑定 |
 | `Log` | 最近 256 行生命周期日志 |
 | `Trace` | 最近 1024 个包（仅 `-tbxdiag` / `-tbxdbg`），用 `tools/tbxtrace.py` 解码 |
+
+## 11. 雷雳网桥
+
+只在加了 `-tbxbridge` 时启用，代码在 `tbx_bridge.cpp`，文件开头的注释对下面每一点有更详细的说明。网络由苹果自己的驱动完成：
+`IOThunderboltLocalNode` 应答对方，`IOThunderboltXDomainLink` 读取对方的属性，`AppleThunderboltIP` 登录并收发数据，它的端口本来就是
+`bridge0` 的成员。ICM 掌控时行不通的地方和处理办法：
+
+| 苹果的预期 | ICM 掌控时 | TBICMBridge |
+|---|---|---|
+| 对面的路由器属于另一台主机时，读它会得到错误 8（"loop"） | 不确定 ICM 会不会转发这种读 | 只对 ICM 报告的那个 route 代答 |
+| 对方应答 UUID 请求 | ICM 的事件里已经有 UUID | 用事件的内容构造应答 |
+| 本机只有一个 UUID | 对方认识的可能是 ICM 的 UUID，也可能是苹果的 Domain UUID | 做转换，并跟随对方使用的那一个 |
+| 往配置空间写 hop 表就建好数据通道 | 写停在影子里 | 收发两条路径都激活后，用苹果的路径号和环号发送 `APPROVE_XDOMAIN`；拆除用邮箱命令 `DISCONNECT_PA` / `DISCONNECT_PB` |
+| NHI 端口知道自己的编号和最大 HopID | NUC8 的 DROM 把适配器 5（即 NHI）标为停用，苹果从不读取它 | 上限取自 NHI 的环数，编号填路由器自己使用的那个 |
+| 双方协商合并通道 | 通道归固件管 | 两边的请求都拒绝 |
+
+**早已存在的连接。** 开机时已经接着另一台电脑的，对方可能以为自己还登录着，不再登录。插件在苹果开始工作之前，把那个接口的通道关开一次，
+而且只在 ICM 报告接口上直接连着电脑时才做，接着的硬盘不会碰。关机再开机后，固件会标记这种连接（`link_info` 0x0301），重启后则不标记（0x0001），
+所以开机时不要求有标记，唤醒时要求。
+
+**线程。** `AppleThunderboltIP` 在控制器的 command gate 里运行，而 ICM 命令也需要它。所以挂钩里只记下路径，50 ms 后由 thread call 批准；
+拆除路径只用邮箱，当场完成。
+
+**发送。** 内核采样显示，苹果的一个线程一直占满，每帧 2.5 µs，其中四分之一用于复制数据。通道接通期间省掉两步：
+
+- `bindToMapper()` 只需把命令和 IOMMU 映射器绑定一次，它用"映射器为空"判断还没绑过。没有 IOMMU 时映射器永远为空，于是每帧都新建一个
+  `IODMACommand`。现在已经有的就继续用，和 Mac 上一样。
+- 一个发送队列由 16 个优先级队列组成，每帧要给它们各上两次锁。现在不上锁就能认出空队列。
+
+接收方向保留端到端流量控制，避免对方发来的数据超过缓冲。

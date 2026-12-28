@@ -388,7 +388,7 @@ void traceAdd(uint8_t flags, uint8_t pdf, uint64_t route, uint32_t addr, uint32_
 	}
 }
 
-static inline void sealPacket(uint8_t *buf, uint32_t bodyBytes) {
+void sealPacket(uint8_t *buf, uint32_t bodyBytes) {
 	wrBE(buf + bodyBytes, g.fn.crc32(buf, bodyBytes));
 }
 
@@ -414,6 +414,24 @@ static void txIcm(TxCommand *tx, uint8_t *buf) {
 	g.fn.txSetSOF(tx, PDF_ICM_CMD);
 	g.carrierInFlight = true;
 	traceAdd(TrTx | TrIcm, PDF_ICM_CMD, 0, rdRaw(g.icmReq), n + 4);
+}
+
+// The carrier's own frame is a one-dword read of the host router: keep its route and sequence number.
+static void txConfig(TxCommand *tx, uint8_t *buf) {
+	static constexpr uint32_t kSeq = 3U << 27;
+	g.carrierAddr = (g.carrierAddr & ~kSeq) | (rdBE(buf + 8) & kSeq);
+	wrBE(buf + 8, g.carrierAddr);
+	uint32_t body = kHdrBytes;
+	if (g.carrierPdf == PDF_WRITE) {
+		wrBE(buf + body, g.carrierValue);
+		body += 4;
+	}
+	sealPacket(buf, body);
+	g.fn.txSetLength(tx, body + 4);
+	g.fn.txSetEOF(tx, g.carrierPdf);
+	g.fn.txSetSOF(tx, g.carrierPdf);
+	g.carrierInFlight = true;
+	traceAdd(TrTx, g.carrierPdf, 0, g.carrierAddr, body + 4);
 }
 
 static void txWrite(ConfigCommand *cmd, TxCommand *tx, uint8_t *buf, uint32_t len, uint64_t route, uint32_t addr) {
@@ -446,7 +464,7 @@ static void txWrite(ConfigCommand *cmd, TxCommand *tx, uint8_t *buf, uint32_t le
 	p->port = a.port;
 	p->offset = a.offset;
 	p->length = a.length;
-	p->kind = 1;
+	p->kind = PkWrite;
 	p->stamp = mach_absolute_time();
 	for (uint32_t i = 0; i < a.length && i < 64; i++)
 		p->data[i] = rdRaw(buf + kHdrBytes + 4 * i);
@@ -457,9 +475,9 @@ static void txWrite(ConfigCommand *cmd, TxCommand *tx, uint8_t *buf, uint32_t le
 	traceAdd(TrTx | TrShadowed, PDF_WRITE, route, addr, len);
 }
 
-static void txSwallow(ConfigCommand *cmd, TxCommand *tx, uint8_t *buf, uint32_t len, uint64_t route, uint8_t pdf) {
+void swallowRequest(ConfigCommand *cmd, TxCommand *tx, uint8_t *buf, uint32_t len, uint64_t route, uint8_t pdf, PendingKind kind) {
 	// Round-trip through the host router (route 0 always answers) so Apple's timers and
-	// queueing behave normally; the command is completed with success when the read returns.
+	// queueing behave normally; the command is finished according to `kind` when the read returns.
 	Addr r {0, 1, 0, CFG_SWITCH, 0};
 	uint32_t sent = r.encode();
 
@@ -469,15 +487,20 @@ static void txSwallow(ConfigCommand *cmd, TxCommand *tx, uint8_t *buf, uint32_t 
 	p->cmd = cmd;
 	p->route = 0;
 	p->sentAddr = sent;
-	p->kind = 2;
+	p->kind = kind;
 	p->stamp = mach_absolute_time();
+	for (uint32_t i = 0; i < 3; i++)          // Apple's own header, for an answer built from it
+		p->data[i] = rdRaw(buf + 4 * i);
 	IOSimpleLockUnlock(g.lock);
+	g.inflight = cmd;                         // PDF 6 requests are not tracked by onTransmit()
+	g.inflightIsRead = false;
 
 	wrBE(buf, 0);
 	wrBE(buf + 4, 0);
 	turnIntoRead(tx, buf, sent);
 	g.stats.requestsSwallowed++;
-	logLine("swallowed pdf %u for route 0x%llx", pdf, (unsigned long long)route);
+	if (kind != PkLoop)                       // Apple reads a peer's router several times per scan
+		logLine("swallowed pdf %u for route 0x%llx", pdf, (unsigned long long)route);
 	traceAdd(TrTx | TrSwallowed, pdf, route, 0, len);
 }
 
@@ -505,12 +528,22 @@ bool onTransmit(ControlPath *cp, ConfigCommand *cmd, TxCommand *tx) {
 	if (cmd == g.carrier && g.carrierArmed) {
 		g.inflight = cmd;
 		g.inflightIsRead = false;
-		txIcm(tx, buf);
+		if (g.carrierPdf == PDF_ICM_CMD)
+			txIcm(tx, buf);
+		else
+			txConfig(tx, buf);
 		return true;
 	}
 
 	uint64_t route = len >= 8 ? pktRoute(buf) : 0;
 	uint32_t addr = len >= 16 ? rdBE(buf + 8) : 0;
+	bool wasPort0 = false;
+
+	if (g.bridge && g.translate && g.mode && route == 0 && (pdf == PDF_READ || pdf == PDF_WRITE)) {
+		const uint32_t fixed = bridgeNhiAddress(buf, len, addr);
+		wasPort0 = fixed != addr;
+		addr = fixed;
+	}
 
 	if (pdf == PDF_READ || pdf == PDF_WRITE || pdf == PDF_RESET || pdf == PDF_OVERRIDE ||
 	    pdf == PDF_PREPARE_TO_SLEEP) {
@@ -519,12 +552,16 @@ bool onTransmit(ControlPath *cp, ConfigCommand *cmd, TxCommand *tx) {
 		g.inflightRoute = route;
 		g.inflightAddr = addr;
 		g.inflightIsRead = pdf == PDF_READ;
+		g.inflightWasPort0 = wasPort0;
 	}
 
 	if (!g.translate || g.mode == 0) {
 		traceAdd(TrTx, pdf, route, addr, len);
 		return true;
 	}
+
+	if (g.bridge && bridgeTransmit(cmd, tx, buf, len, pdf, route))
+		return true;                          // replaced by a round-trip to the host router
 
 	switch (pdf) {
 		case PDF_WRITE:
@@ -533,7 +570,7 @@ bool onTransmit(ControlPath *cp, ConfigCommand *cmd, TxCommand *tx) {
 		case PDF_RESET:
 		case PDF_OVERRIDE:
 		case PDF_PREPARE_TO_SLEEP:
-			txSwallow(cmd, tx, buf, len, route, pdf);
+			swallowRequest(cmd, tx, buf, len, route, pdf, PkSwallow);
 			break;
 		default:
 			// READ, NOTIFY_ACK, XDOMAIN_REQ/RESP, ERROR: unchanged
@@ -667,7 +704,7 @@ static bool hideAdapter(uint64_t route, uint32_t addr, uint8_t *buf, uint32_t le
 }
 
 // Same check as IOThunderboltConfigCommand::processResponse(): last dword against the rest.
-static bool rxCrcOk(const uint8_t *buf, uint32_t len) {
+bool rxCrcOk(const uint8_t *buf, uint32_t len) {
 	uint32_t body = (len & ~3U) - 4;
 	return rdBE(buf + body) == g.fn.crc32(buf, body);
 }
@@ -692,7 +729,7 @@ bool onReceive(ControlPath *cp, RxCommand *rx) {
 		// The command code is compared first (Linux icm_match() does the same): a late answer to an
 		// earlier command must not use up the carrier of the current one.
 		uint8_t code = (uint8_t)rdBE(buf);
-		if (len >= sizeof(IcmHdr) + 4 && code == g.icmReq[0] && g.carrier && g.inflight == g.carrier &&
+		if (len >= sizeof(IcmHdr) + 4 && g.carrierPdf == PDF_ICM_CMD && code == g.icmReq[0] && g.carrier && g.inflight == g.carrier &&
 		    __atomic_exchange_n(&g.carrierInFlight, false, __ATOMIC_ACQ_REL)) {
 			uint32_t n = (len - 4) & ~3U;           // strip CRC
 			for (uint32_t i = 0; i < n; i += 4)
@@ -701,8 +738,15 @@ bool onReceive(ControlPath *cp, RxCommand *rx) {
 			__atomic_store_n(&g.icmRespReady, true, __ATOMIC_RELEASE);
 			g.fn.cpCompleteCommand(cp, g.carrier, kIOReturnSuccess);
 		} else {
+			// With a computer attached the firmware sends 0x08 for every XDomain frame of ours. Once is
+			// enough: dozens per login would push everything else out of the log.
+			static bool sentSeen = false;
 			g.stats.icmStrayResponses++;
-			logLine("stray ICM response 0x%02x (%u bytes)", code, len);
+			if (code != ICM_XDOMAIN_PACKET_SENT || !sentSeen)
+				logLine("stray ICM response 0x%02x (%u bytes)", code, len);
+			else
+				__atomic_fetch_add(&g.gen, 1, __ATOMIC_RELAXED);   // the counters still have to be published
+			sentSeen |= code == ICM_XDOMAIN_PACKET_SENT;
 		}
 		return true;
 	}
@@ -732,16 +776,48 @@ bool onReceive(ControlPath *cp, RxCommand *rx) {
 		return false;
 	}
 
+	// In answers about the router itself the port is the adapter they came from: on route 0 that is the NHI.
+	if (pdf == PDF_READ && route == 0) {
+		const Addr a = Addr::decode(addr);
+		if (a.space == CFG_SWITCH && a.port)
+			g.hostAdapter = a.port;
+	}
+
+	if (g.carrierPdf != PDF_ICM_CMD && g.carrier && g.inflight == g.carrier && route == 0 &&
+	    (pdf == g.carrierPdf || pdf == PDF_ERROR)) {
+		const uint32_t code = addr & 0xff;
+		const bool answer = pdf == g.carrierPdf && sameRequestAddr(addr, g.carrierAddr) && rxCrcOk(buf, len) &&
+		                    (pdf != PDF_READ || len >= kHdrBytes + 8);
+		const bool refused = pdf == PDF_ERROR && code < 0x20 && code != 0x0c && code != 0x0d && code != 0x0e;
+		if ((answer || refused) && __atomic_exchange_n(&g.carrierInFlight, false, __ATOMIC_ACQ_REL)) {
+			if (answer && pdf == PDF_READ)
+				g.carrierValue = rdBE(buf + kHdrBytes);
+			__atomic_store_n(&g.icmRespReady, answer, __ATOMIC_RELEASE);
+			traceAdd(TrRx | TrConsumed, pdf, route, addr, len);
+			g.fn.cpCompleteCommand(cp, g.carrier, answer ? kIOReturnSuccess : kIOReturnIOError);
+			return true;
+		}
+	}
+
 	if (pdf == PDF_READ) {
 		Pending p;
 		if (pendingTake(route, addr, &p)) {
-			if (p.kind == 1) {
+			if (p.kind == PkUuid || p.kind == PkRefuse) {
+				// The frame now is the peer's answer; Apple's own processResponse() takes it from here.
+				if (bridgeAnswer(rx, buf, p)) {
+					traceAdd(TrRx | TrSwallowed, PDF_XDOMAIN_RESP, pktRoute(buf), rdBE(buf + 8), (uint32_t)g.fn.rxGetRecvLength(rx));
+					return false;
+				}
+				g.fn.cpCompleteCommand(cp, p.cmd, kIOReturnNotResponding);   // the peer left meanwhile
+				return true;
+			}
+			if (p.kind == PkWrite) {
 				Addr a = Addr::decode(addr);
 				uint32_t have = (len - kHdrBytes - 4) / 4;
 				recordShadow(p, buf + kHdrBytes, have < a.length ? have : a.length);
 			}
-			g.fn.cpCompleteCommand(cp, p.cmd, kIOReturnSuccess);
-			traceAdd(TrRx | TrConsumed | (p.kind == 1 ? TrShadowed : TrSwallowed), pdf, route, addr, len);
+			g.fn.cpCompleteCommand(cp, p.cmd, p.kind == PkLoop ? kStatusLoop : kIOReturnSuccess);
+			traceAdd(TrRx | TrConsumed | (p.kind == PkWrite ? TrShadowed : TrSwallowed), pdf, route, addr, len);
 			return true;
 		}
 		bool patched = false;
@@ -758,6 +834,13 @@ bool onReceive(ControlPath *cp, RxCommand *rx) {
 				g.stats.readsUnattributed++;
 			if (attributed && hideAdapter(route, reqAddr, buf, len))
 				patched = true;
+			if (attributed && g.inflightWasPort0) {
+				// Outside the switch space IOThunderboltConfigReadCommand::processResponse() compares the port
+				// as well, drops what does not match and waits for a timeout.
+				wrBE(buf + 8, addr & ~kAddrPortMask);
+				sealPacket(buf, (len - 4) & ~3U);
+				patched = true;
+			}
 		}
 		if (patched || !inEepromWindow(route, Addr::decode(addr)))
 			traceAdd(TrRx | (patched ? TrOverlay : 0), pdf, route, addr, len);
@@ -771,9 +854,19 @@ bool onReceive(ControlPath *cp, RxCommand *rx) {
 		// in-flight conversion. Anything else answers the outstanding request: let Apple's own
 		// processResponse() turn it into the write's error completion.
 		uint32_t code = addr & 0xff;
-		if (code < 0x20 && code != 0x0c && code != 0x0d && code != 0x0e)
+		if (code < 0x20 && code != 0x0c && code != 0x0d && code != 0x0e) {
+			if (g.bridge && g.errorsToLog) {
+				const Addr a = Addr::decode(g.inflightAddr);
+				g.errorsToLog--;
+				logLine("error %u for r%llx %s p%u +0x%x (%u)", code, (unsigned long long)g.inflightRoute,
+				        spaceName(a.space), a.port, a.offset, a.length);
+			}
 			pendingDropInflight(route);
+		}
 	}
+
+	if (g.bridge && g.translate && g.mode && (pdf == PDF_XDOMAIN_REQ || pdf == PDF_XDOMAIN_RESP))
+		bridgeReceive(buf, len, pdf, route);
 
 	if (pdf != PDF_WRITE || !inEepromWindow(route, Addr::decode(addr)))
 		traceAdd(TrRx, pdf, route, addr, len);
