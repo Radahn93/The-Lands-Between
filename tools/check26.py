@@ -17,8 +17,10 @@ d = open(kc, 'rb').read(); E = entries(d)
 tab = {k: {n for n, t, s, de, v in entry_symbols(d, E[k][1]) if v and (t & 0x0e) == 0x0e} for k in
        ('com.apple.iokit.IOThunderboltFamily', 'com.apple.driver.AppleThunderboltNHI')}
 have = set().union(*tab.values()); LS = {'__ZN23IOThunderboltController9lateSleepEv', '__ZN23IOThunderboltController9lateSleepEb'}
-# only in macOS 26, where commands keep their mapper; without it that hook is left out
-NEW = {'__ZN28IOThunderboltTransmitCommand12bindToMapperE11OSSharedPtrI8IOMapperE'}
+# only in macOS 26, where commands keep their mapper; without them those hooks are left out
+NEW = {'__ZN28IOThunderboltTransmitCommand12bindToMapperE11OSSharedPtrI8IOMapperE',
+       '__ZN27IOThunderboltReceiveCommand12bindToMapperE11OSSharedPtrI8IOMapperE',
+       '__ZNK26IOThunderboltTransmitQueue10copyMapperEv', '__ZNK25IOThunderboltReceiveQueue10copyMapperEv'}
 miss = [w for w in want if w not in have and w not in LS | NEW]; ls = LS & have; bad = 0
 print(f'IOThunderboltFamily / NHI symbols: {len(want)} referenced, missing: {miss or "none"}; lateSleep form: {sorted(ls)}')
 print('only in macOS 26, here:', {w: w in have for w in sorted(NEW & set(want))})

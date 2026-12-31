@@ -23,6 +23,7 @@ stays in charge.
 - [Development approach](#development-approach)
 - [Status](#status)
 - [Thunderbolt networking (experimental)](#thunderbolt-networking-experimental)
+- [Speed](#speed)
 - [Requirements and limits](#requirements-and-limits)
 - [Install](#install)
 - [Boot arguments](#boot-arguments)
@@ -124,10 +125,22 @@ Technical reference (hook table, translation rules, sleep sequence, boot-time in
 |---|---|
 | Machine | Intel NUC8i5BEK (Bean Canyon), SMBIOS `Macmini8,1` |
 | Controller | Alpine Ridge C 2C / JHL6340 (NHI `8086:15d9`) |
-| macOS | 26.7.5 (25G450) with 0.2.4 and 0.3.0; 15.8.3 (24H241) with 0.1.0. Both ship IOThunderboltFamily 9.3.3 and AppleThunderboltNHI 7.2.81, but the binaries differ |
+| macOS | 26.7.5 (25G450) with 0.2.4, 0.3.0 and 0.3.2; 15.8.3 (24H241) with 0.1.0. Both ship IOThunderboltFamily 9.3.3 and AppleThunderboltNHI 7.2.81, but the binaries differ |
 | Boot loader | OpenCore with Lilu 1.7.2 ([example config](examples/README.md)) |
 | Device | Samsung Portable SSD X5 (Thunderbolt 3) |
-| Other computer | a Windows 10 notebook with Thunderbolt 3 (0.3.0) |
+| Other computer | a notebook with Thunderbolt 3, running Windows 10 (0.3.0) or Ubuntu with Linux 7.0 (0.3.1, 0.3.2) |
+
+Verified on macOS 26.7.5 with 0.3.2 and with 0.3.1, the internal build before it, always with `-tbxbridge` set:
+
+| Test | Build | Result |
+|---|---|---|
+| restart with the Ubuntu notebook connected | 0.3.2 | link up by itself about 16 s after the start |
+| unplug the Ubuntu notebook and plug it in again | 0.3.1 | link up 2.4 s after the plug |
+| speed to and from the Ubuntu notebook | 0.3.2 | see [Speed](#speed) |
+| X5 plugged in after a cold boot, no other computer in that session | 0.3.2 | normal, 40 Gb/s |
+| X5: 8 GiB written and read per run, 4 GiB compared by checksum | 0.3.2 | 2116 / 2719 MB/s; checksum matches |
+
+The tests with Windows below were not repeated with 0.3.2.
 
 Verified on macOS 26.7.5 with 0.3.0, always with `-tbxbridge` set. "Test build" is a build of the same day whose
 later changes only concern the speed of sending and the restart:
@@ -142,7 +155,7 @@ later changes only concern the speed of sending and the restart:
 | X5: 8 GB written and read, 4 GiB compared by checksum | 0.3.0 | 2130 / 2604 MB/s, as with 0.2.4; checksum matches |
 | X5: sleep / wake, cold boot | test build | normal |
 
-ICM command failures and CRC errors were 0. Not tested: 0.3.0 without `-tbxbridge` on hardware, 0.3.0 on macOS 15
+ICM command failures and CRC errors were 0. Not tested: 0.3.0 and later without `-tbxbridge` on hardware or on macOS 15
 hardware, transfers of several hours.
 
 Verified on macOS 26.7.5 with 0.2.4 and with 0.2.3, the internal build before it (0.2.4 only changes how
@@ -157,7 +170,7 @@ long root switch creation is retried):
 
 ICM command failures and CRC errors were 0 throughout.
 
-Verified on macOS 15.8.3 with 0.1.0. **0.2.4 and 0.3.0 have not been run on macOS 15 hardware**; there they are covered
+Verified on macOS 15.8.3 with 0.1.0. **0.2.4 and later have not been run on macOS 15 hardware**; there they are covered
 only by the [user-space tests](#build-from-source):
 
 - System Information shows the Thunderbolt bus (vendor, device name, UID, firmware version, port)
@@ -188,7 +201,8 @@ macOS's own **Thunderbolt Bridge** (`bridge0`). Apple's driver does the networki
 while the ICM is in charge: finding the peer, the UUID the peer knows this computer by, and the data path, which only the
 firmware can set up. How it works is described in [docs/DESIGN.md](docs/DESIGN.md#11-thunderbolt-networking).
 
-It has been tested against **one Windows 10 PC**. Another Mac, a Linux computer and two peers at once are untested.
+It has been tested against **one notebook**: with Windows 10 (0.3.0) and with Ubuntu (0.3.1 and 0.3.2). Ubuntu has mainly
+been used to measure speed, so treat that combination as less proven. Another Mac and two peers at once are untested.
 
 **Large packets.** macOS uses 1500-byte packets on the bridge, which held Windows → Mac at 2 Gb/s. Windows uses 65522.
 To raise the Mac's side at every start:
@@ -197,18 +211,63 @@ To raise the Mac's side at every start:
 sudo sh tools/bridge-mtu.sh install      # one LaunchDaemon, sets MTU 65518; "uninstall" removes it
 ```
 
-| Measured with MTU 65518, one 20 Gb/s lane | Result |
-|---|---|
-| Mac → PC, `iperf3 -P 4` | 10 to 12.6 Gb/s |
-| Mac → PC, what leaves the Mac (UDP without limit) | about 15 Gb/s |
-| PC → Mac, `iperf3 -P 4 -w 4M -l 1M` | 8.25 Gb/s, no loss |
+With that, about 10 to 14 Gb/s leave for the other computer and 8 to 12 Gb/s come back, see [Speed](#speed).
 
 Known weakness: Apple's end-to-end flow control is switched off for sending, because with it only about 0.6 Gb/s got
-through. A peer that cannot keep up therefore loses packets. With four parallel connections to the PC, one or two
+through. A peer that cannot keep up therefore loses packets. With four parallel connections to the Windows PC, one or two
 sometimes stood still for seconds while the others used the bandwidth.
 
 Tools: `tools/peer.py` shows how far the connection got, `tools/speed.py` measures with nothing but `curl` on the other
 side.
+
+## Speed
+
+Measured on the NUC8i5BEK with macOS 26.7.5. Single runs of the same thing differ by several percent, runs on different days
+by more, so small differences mean nothing.
+
+**Between two computers** ([Thunderbolt networking](#thunderbolt-networking-experimental)): `iperf3`, one 20 Gb/s lane, MTU
+65518 on the Mac. The other computer is the same notebook in both columns.
+
+| Gb/s | Windows 10, 0.3.0 | Ubuntu (Linux 7.0), 0.3.2 |
+|---|---|---|
+| Mac → notebook, 1 connection | – | 13.4 and 14.1 |
+| Mac → notebook, 4 connections | 10 to 12.6 | 13.5 and 13.7 |
+| Mac → notebook, 4 connections, `-w 512K` | – | 14.1 and 14.2 |
+| what leaves the Mac, UDP without limit | about 15 | 14.1 to 15.3 |
+| notebook → Mac, 1 connection | – | 12.1 |
+| notebook → Mac, `-P 4 -w 4M -l 1M` | 8.25 | 12.3 (with 0.3.1) |
+
+The columns differ mainly because of the other system, not because of the version: in an earlier session 0.3.1 and Ubuntu
+reached 14.6, 14.1 and 15.3 Gb/s in the first three rows and 12.4 Gb/s from the notebook with one connection. The speed
+with Windows has not been measured again since 0.3.0.
+
+**What 0.3.2 changes**, compared within one session with Ubuntu. The UDP and receiving rows were switched while data was
+flowing (3 s each, two rounds), the TCP sending rows are two runs of 10 s each.
+Measured with a test build that is 0.3.2 plus a switch that works while running. "–" was not measured:
+
+| | Apple's way (`tbxfast=0`) | as 0.3.1 sends (`tbxfast=7`) | 0.3.2 |
+|---|---|---|---|
+| sending, UDP without limit | 10.9 Gb/s | 13.3 Gb/s | **14.7 Gb/s** |
+| sending, 1 TCP connection | – | 12.9 Gb/s | **13.8 Gb/s** |
+| sending, 4 TCP connections | – | 13.4 Gb/s | 13.6 Gb/s |
+| sending, 4 TCP connections, `-w 512K` | – | 14.1 Gb/s | 14.2 Gb/s |
+| receiving, 1 TCP connection | 11.8 Gb/s | – | 12.1 Gb/s |
+| CPU time of the kernel while receiving, of one core | 141 % | – | **99 %** |
+
+So sending gains with UDP and with a single connection, and nothing that could be told from chance with four. Receiving is
+not faster, it takes about a third less CPU time.
+
+**Storage**: Samsung Portable SSD X5, blocks of 1 MiB, 8 GiB per run. Queue depth 8 is the average of three runs, queue
+depth 1 a single run:
+
+| MB/s | 0.2.4 | 0.3.0 | 0.3.2 |
+|---|---|---|---|
+| write, queue depth 8 | 2100 | 2130 | 2116 |
+| read, queue depth 8 | 2642 | 2604 | 2719 |
+| write, queue depth 1 | 1334 | 1322 | 1239 |
+| read, queue depth 1 | 1983 | 1981 | 1901 |
+
+The plugin does not touch the data of a disk, and no version changed anything here on purpose.
 
 ## Requirements and limits
 
@@ -263,7 +322,7 @@ the plugin does not start in Safe Mode. To remove it, delete the `Kernel → Add
 | `-tbxbridge` | off | Thunderbolt networking with another computer (experimental). The three below only matter with it |
 | `-tbxnoretrain` | – | do not switch the lanes off and on once when another computer was already connected at boot or wake |
 | `-tbxtxe2e` | – | keep Apple's end-to-end flow control for sending (very slow with the tested PC) |
-| `tbxfast=` | 3 | work per frame that is left out: 1 = rebuilding the DMA object, 2 = locking empty queues; 0 = as Apple does it |
+| `tbxfast=` | 15 | work per frame that is left out, add up what you want: 1 = rebuilding the DMA object when sending, 2 = locking empty queues, 4 = rebuilding the DMA object when receiving, 8 = searching for an IOMMU; 0 = as Apple does it |
 
 ## Diagnostics
 
@@ -292,7 +351,7 @@ GitHub Actions builds every push and attaches the zip to a release when a `v*` t
 ([`.github/workflows/build.yml`](.github/workflows/build.yml)).
 
 ```bash
-./tests/run.sh                                      # 171 checks in user space, no kext is loaded
+./tests/run.sh                                      # 191 checks in user space, no kext is loaded
 python3 tools/check26.py <kext binary> <BootKC> <Lilu binary>   # symbols against a kernel collection
 ```
 

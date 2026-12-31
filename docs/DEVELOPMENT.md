@@ -326,7 +326,38 @@ Finding the limit of the sending side took several wrong turns, which is why the
 - What exactly the CPU did was then guessed, wrongly (round 19). Kernel samples (`tools/cpuprofile.py`) gave the answer at once:
   copying 26 %, queue locks 17 %, looking for an IOMMU mapper 12 %, rebuilding the DMA object 12 %.
 - Remembering the missing mapper looked as good as the others in the samples and gained nothing when measured, so it is
-  not in the release.
+  not in the release. (That measurement was void, see 9.7.)
+
+### 9.7 The other direction (0.3.1 and 0.3.2)
+
+An independent review of the networking code led to 0.3.1: six fixes for rare moments, such as a cable pulled while its lanes
+are about to be reset. They are listed in the [changelog](../CHANGELOG.md).
+
+Up to then only Windows had been at the other end, and 8.25 Gb/s was the best the Mac had received. The same notebook with
+Ubuntu sent 12.4 Gb/s to 0.3.1: Windows had been the limit, not the Mac. Kernel samples of the receiving side then showed:
+
+- Apple's receiving thread was busy 85 % of the time. Rebuilding the DMA object took 22 % of its work and searching for an
+  IOMMU 16 %, both useless without one.
+- The receive ring was nevertheless empty after nearly every frame. In that recording the other computer or the link set the pace, so the
+  samples promised less CPU time, not more speed.
+
+The search for the IOMMU had been tried for 0.3.0 and dropped as useless. That test had hooked
+`IOThunderboltController::copyMapper()`, which the two queues never call: they have a `copyMapper()` of their own. Hooked in the
+right place, it is worth 1.4 Gb/s of what leaves the Mac.
+
+Each shortcut was then switched off by itself while data was flowing (two rounds of 3 s, Ubuntu at the other end):
+
+| | sending, UDP without limit | receiving, 1 TCP connection | kernel CPU while receiving, of one core |
+|---|---|---|---|
+| all on | 14.7 Gb/s | 12.1 Gb/s | 99 % |
+| without 1, DMA object when sending | 13.6 Gb/s | – | – |
+| without 2, locks of empty queues | 13.5 Gb/s | – | – |
+| without 4, DMA object when receiving | – | 12.4 Gb/s | 117 % |
+| without 8, search for an IOMMU | 13.3 Gb/s | 12.0 Gb/s | 116 % |
+| all off, Apple's way | 10.9 Gb/s | 11.8 Gb/s | 141 % |
+
+As expected, receiving did not become faster; the differences between 11.8 and 12.4 Gb/s are chance. With TCP the gain in sending
+shrinks to 7 % for one connection and disappears in the scatter for four.
 
 ## 10. Audits
 
@@ -376,7 +407,7 @@ default so a normal user gets only counters and the lifecycle log.
   Information output, `lateSleep took … ms` in the system log.
 - **Symbols.** Every build lists its undefined symbols; each was matched against the exports of the
   kernel, Lilu and IOPCIFamily. 0.1.0 uses exactly the same 338 external symbols as the
-  hardware-tested pre.8; 0.2.4 adds two (`IOLockTryLock`, `version_major`), 0.3.0 one more (`memcmp`).
+  hardware-tested pre.8; 0.2.4 adds two (`IOLockTryLock`, `version_major`), 0.3.0 one more (`memcmp`), 0.3.2 none.
 - **Reproducible builds.** Two builds of the same source differ only in the linker-generated
   `LC_UUID`.
 - **Version rules.** `build.sh` fails if `OSBundleCompatibleVersion` exceeds `CFBundleVersion`, the
@@ -396,6 +427,7 @@ default so a normal user gets only counters and the lifecycle log.
 - Log what is let through, not only what is blocked: an exception that is only counted hides its own mistakes.
 - The same version number does not mean the same binary. Compare the code on every macOS release.
 - Measure where the time goes before changing anything, and measure every change by itself.
+- "No effect" may mean that the change never ran. Count how often a hook is used before believing its measurement.
 - Code that never runs on Apple's hardware is untested code: "no IOMMU" was such a case.
 
 ## 13. Open questions

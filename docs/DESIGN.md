@@ -47,7 +47,7 @@ routed, the plugin stays inactive.
 | AppleThunderboltNHI | `AppleThunderboltNHIType3::lateSleep / signalGo2Sx / waitForOk2Go2Sx` | all or none | hold GO2SX until the ICM is unloaded |
 | IOThunderboltFamily | `IOThunderboltPath::activateSynchronous / deactivateSynchronous` | `-tbxbridge` only | learn the network paths, hand them to the ICM |
 | IOThunderboltFamily | `IOThunderboltTransmitQueue::enableE2EFlowControl` | `-tbxbridge` only | no end-to-end flow control for sending |
-| IOThunderboltFamily | `IOThunderboltTransmitCommand::bindToMapper` (macOS 26), `IOThunderboltCommandQueue::dequeueCommand` | `-tbxbridge` only | leave out useless work per frame |
+| IOThunderboltFamily | `IOThunderboltTransmitCommand::bindToMapper`, `IOThunderboltReceiveCommand::bindToMapper`, `IOThunderboltTransmitQueue::copyMapper`, `IOThunderboltReceiveQueue::copyMapper` (all macOS 26), `IOThunderboltCommandQueue::dequeueCommand` | `-tbxbridge` only | leave out useless work per frame |
 | both | scan counters, `Controller::sleep`, NHI / HAL sleep steps | `-tbxdiag` only | logging, behaviour unchanged |
 
 Apple functions that are called but not hooked include `IOThunderboltControlPath::completeCommand`,
@@ -240,7 +240,7 @@ Published as the `TBICMBridge` dictionary on `IOThunderboltController`, every 5 
 | `Root Switch Retries` | boot retries |
 | `Command Timeouts Restored` | commands set back to 100 ms: above 0 on macOS 26, 0 on macOS 15 |
 | `Bridge`, `Bridge Peers`, `Bridge Path Up`, `Bridge Fast` | networking: switched on, computers the ICM reports, data path approved, `tbxfast` |
-| `Bridge …` (others, only with `-tbxbridge`) | networking counters: events, answers, UUID swaps, approvals, disconnects, lane resets, skipped binds |
+| `Bridge …` (others, only with `-tbxbridge`) | networking counters: events, answers, UUID swaps, approvals, disconnects, lane resets, skipped binds and mapper searches |
 | `Log` | last 256 lifecycle lines |
 | `Trace` | last 1024 packets (`-tbxdiag` / `-tbxdbg` only), decoded by `tools/tbxtrace.py` |
 
@@ -264,18 +264,23 @@ not work under the ICM, and what is done about it:
 in and never log in again. The lanes of that connector are switched off and on once, before Apple starts, and only if the
 ICM reports a computer directly at the connector; an attached disk is never touched. After a power-off the firmware marks
 such a connection (`link_info` 0x0301), after a restart it does not (0x0001), so at boot the mark is not required. After a
-wake it is.
+wake it is. Right before the lanes are switched off the plugin checks again that the same peer is there and that there was no
+sleep in between; if a lane stays off afterwards, the connection is not used.
 
 **Threads.** `AppleThunderboltIP` runs under the controller's command gate, which an ICM command needs as well. Paths are
 therefore only noted in the hook and approved by a thread call 50 ms later; taking a path down needs only the mailbox and
 is done at once.
 
-**Sending.** Kernel samples showed one thread of Apple's at 100 %, 2.5 µs per frame, a quarter of it for copying data. Two
-steps are left out while a path is up:
+**Sending and receiving.** Kernel samples showed one thread of Apple's sending at 100 %, 2.5 µs per frame, a quarter of it for
+copying data, and another one receiving, busy 85 % of the time at 12.3 Gb/s. These steps are left out while a path is up
+(in brackets the bit of `tbxfast`):
 
-- `bindToMapper()` binds a command to the IOMMU mapper once and recognises "not bound yet" by the mapper being null. Without
+- `bindToMapper()` (1 for sending, 4 for receiving) binds a command to the IOMMU mapper once and recognises
+  "not bound yet" by the mapper being null. Without
   an IOMMU it is always null, so every frame gets a new `IODMACommand`. A command that has one keeps it, as on a Mac.
-- A transmit queue consists of 16 queues by priority. Each is looked at under its own lock, all of them twice per frame. An
+- (2) A transmit queue consists of 16 queues by priority. Each is looked at under its own lock, all of them twice per frame. An
   empty one is recognised without the lock.
+- (8) Before every bind the queue searches the registry for its mapper. If there is none, that is remembered for this queue
+  until a path comes or goes. A mapper that exists is never remembered.
 
 End-to-end flow control stays on for receiving, which keeps the peer from sending more than there are buffers for.

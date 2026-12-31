@@ -8,7 +8,45 @@ All notable changes to this project are documented here. Version numbers are tho
 
 `0.1.0` is the first public release. Everything before it is listed as `0.1.0-pre.N`: these were
 internal test builds made while the driver was being developed on the test machine and were never
-published as downloads. The same goes for 0.2.2 and 0.2.3: their changes are part of 0.2.4. The reasoning behind each step is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+published as downloads. The same goes for 0.2.2 and 0.2.3, whose changes are part of 0.2.4, and for 0.3.1, which is part of
+0.3.2. The reasoning behind each step is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+
+## 0.3.2 — 2026-12-30
+
+Faster sending, less CPU time when receiving, and fixes from an independent review of the networking code. Everything here
+concerns `-tbxbridge`. Includes the internal build 0.3.1.
+
+### Added
+- Two more steps are left out for every frame on a machine without an IOMMU, on macOS 26 only: rebuilding the DMA object of a
+  receive buffer, and searching the registry for an IOMMU in both directions. Compared live with Ubuntu at the other end:
+
+  | | Apple's way | as 0.3.1 sends | 0.3.2 |
+  |---|---|---|---|
+  | sending, UDP without limit | 10.9 Gb/s | 13.3 Gb/s | 14.7 Gb/s |
+  | sending, 1 TCP connection | – | 12.9 Gb/s | 13.8 Gb/s |
+  | sending, 4 TCP connections | – | 13.4 Gb/s | 13.6 Gb/s |
+  | receiving, 1 TCP connection | 11.8 Gb/s | – | 12.1 Gb/s |
+  | CPU time of the kernel while receiving, of one core | 141 % | – | 99 % |
+
+  All measurements are in the [README](README.md#speed).
+- `tbxfast=` has two more bits (4 and 8), its default is now 15.
+- IORegistry counters `Bridge Fast RX Binds`, `Bridge Fast TX Mapper` and `Bridge Fast RX Mapper`.
+- 20 more checks in `tests/`, now 191.
+
+### Fixed (0.3.1)
+- A computer reported at boot and unplugged before its lanes were reset left the reset pending, and it could hit whatever was
+  plugged in next. It is now cancelled with the peer, and checked once more right before the lanes are switched off.
+- If a lane could not be switched on again, the connection was still used. Now it is not, and the firmware is asked once more
+  after 5 s.
+- Taking down an old path has two steps. A new path could be approved in between and was then taken down by the second one.
+- A late disconnect message from one connector could take down the same computer at the other connector.
+- With `-tbxbridge`, end-to-end flow control was also switched off when the ICM was not in charge.
+- A disconnect message too short to name anybody could remove every peer. It is now ignored.
+
+### Tested
+- On hardware with macOS 26.7.5, `-tbxbridge`, a notebook running Ubuntu, and a Samsung X5 (speed as before, checksum
+  matches). The tests with Windows were not repeated. Not run on macOS 15 hardware; the functions behind the two new steps do
+  not exist there, so they stay off. Details are in the [README](README.md#status).
 
 ## 0.3.0 — 2026-12-28
 

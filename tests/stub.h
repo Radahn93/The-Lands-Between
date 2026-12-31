@@ -14,7 +14,7 @@
 typedef int IOReturn; typedef unsigned long long mach_vm_address_t; typedef int boolean_t;
 enum : int { kIOReturnSuccess = 0, kIOReturnError = (int)0xe00002bc, kIOReturnNoDevice = (int)0xe00002c0,
 	kIOReturnBadArgument = (int)0xe00002c2, kIOReturnIOError = (int)0xe00002ca, kIOReturnTimeout = (int)0xe00002d6,
-	kIOReturnNotReady = (int)0xe00002d8, kIOReturnAborted = (int)0xe00002eb, kIOReturnNotResponding = (int)0xe00002ed };
+	kIOReturnOffline = (int)0xe00002d7, kIOReturnNotReady = (int)0xe00002d8, kIOReturnAborted = (int)0xe00002eb, kIOReturnNotResponding = (int)0xe00002ed };
 enum { kIODirectionIn = 1, kIOMapInhibitCache = 1, kIOPCIConfigVendorID = 0, kIOPCIConfigDeviceID = 2,
 	kIOPCIConfigBaseAddress0 = 0x10, kMillisecondScale = 1000000 };
 

@@ -68,6 +68,7 @@ struct AppleFns {
 	void (*txSetEOF)(TxCommand *, uint8_t);
 	void (*txSetSOF)(TxCommand *, uint8_t);
 	void *(*txGetDMACommand)(TxCommand *);             // optional
+	void *(*rxGetDMACommand)(RxCommand *);             // optional
 
 	// IOThunderboltReceiveCommand
 	IOMemoryDescriptor *(*rxGetMD)(RxCommand *);
@@ -163,6 +164,9 @@ struct Originals {
 	mach_vm_address_t txQueueE2E {0};
 	mach_vm_address_t txBindToMapper {0};
 	mach_vm_address_t queueDequeue {0};
+	mach_vm_address_t rxBindToMapper {0};
+	mach_vm_address_t txQueueMapper {0};
+	mach_vm_address_t rxQueueMapper {0};
 };
 
 enum class IcmState : uint32_t {
@@ -220,7 +224,8 @@ struct Stats {
 	uint64_t xdBondingRefused;
 	uint64_t xdApproved, xdApproveFailures;
 	uint64_t xdDisconnects;
-	uint64_t xdFastBinds;
+	uint64_t xdFastBinds, xdFastRxBinds;
+	uint64_t xdFastMapper[2];     // by direction: each has a thread of its own
 	uint64_t xdRetrains;
 	uint64_t xdPortFixes;         // hop entries of the NHI that Apple addressed to port 0
 };
@@ -289,7 +294,7 @@ struct IcmEvent {
 };
 
 // What Apple does for every frame of the network and what this plugin leaves out: item 9 in tbx_bridge.cpp.
-enum FastBits : uint32_t { FastBind = 1, FastQueues = 2, FastAll = 3 };
+enum FastBits : uint32_t { FastBind = 1, FastQueues = 2, FastRxBind = 4, FastMapper = 8, FastAll = 15 };
 
 struct State {
 	// configuration (boot-args)
@@ -436,7 +441,7 @@ void keepCommandTimeout(ConfigCommand *cmd);        // right after a command was
 bool rootRetryAllowed(uint32_t done, uint64_t startAbs);   // createRootSwitch retries: count and time budget
 IOReturn icmApproveXDomain(const IcmFrApproveXDomain *rq);  // thread context, never with the controller gate held
 IOReturn icmDisconnectXDomain(uint32_t connector);          // mailbox only: allowed with the gate held
-IOReturn icmRetrainConnector(uint32_t connector);           // thread context; success = both lanes went off and on
+IOReturn icmRetrainConnector(uint32_t connector, uint32_t epoch);   // thread context; success = both lanes went off and on
 IOReturn icmAnnounceAgain();                                // thread context; the ICM reports what is connected
 
 // tbx_bridge.cpp
@@ -448,8 +453,12 @@ void bridgeReceive(uint8_t *buf, uint32_t len, uint8_t pdf, uint64_t route);
 bool bridgeAnswer(RxCommand *rx, uint8_t *buf, const Pending &p);
 void bridgePathActivated(Path *path);
 void bridgePathDeactivating(Path *path);
+bool bridgeHolds(uint32_t connector, uint32_t epoch);       // peer still waiting for its lanes, no sleep since epoch
 bool bridgeTxFlowControl(bool wanted);                      // what a transmit queue gets when Apple wants this
 bool bridgeBound(TxCommand *cmd, const void *mapper);       // true = nothing to do
+bool bridgeBound(RxCommand *cmd, const void *mapper);
+bool bridgeNoMapper(const void *queue, bool receive);       // true = no need to look for one
+void bridgeMapperSeen(const void *queue, bool receive, const void *mapper);
 bool bridgeQueueLayoutKnown(const uint8_t *code);           // of dequeueCommand(), before it is hooked
 bool bridgeQueueEmpty(const void *queue);
 void bridgeReset();                                         // the ICM was unloaded

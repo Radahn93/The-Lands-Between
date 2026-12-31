@@ -44,7 +44,7 @@ Lilu 报告 kext 加载后，所有函数按符号名解析。核心钩子有一
 | AppleThunderboltNHI | `AppleThunderboltNHIType3::lateSleep / signalGo2Sx / waitForOk2Go2Sx` | 全装或全不装 | ICM 卸载前压住 GO2SX |
 | IOThunderboltFamily | `IOThunderboltPath::activateSynchronous / deactivateSynchronous` | 仅 `-tbxbridge` | 得到网络路径，交给 ICM |
 | IOThunderboltFamily | `IOThunderboltTransmitQueue::enableE2EFlowControl` | 仅 `-tbxbridge` | 发送时不用端到端流量控制 |
-| IOThunderboltFamily | `IOThunderboltTransmitCommand::bindToMapper`（macOS 26）、`IOThunderboltCommandQueue::dequeueCommand` | 仅 `-tbxbridge` | 省掉每帧的无用工作 |
+| IOThunderboltFamily | `IOThunderboltTransmitCommand::bindToMapper`、`IOThunderboltReceiveCommand::bindToMapper`、`IOThunderboltTransmitQueue::copyMapper`、`IOThunderboltReceiveQueue::copyMapper`（都仅 macOS 26）、`IOThunderboltCommandQueue::dequeueCommand` | 仅 `-tbxbridge` | 省掉每帧的无用工作 |
 | 两者 | 扫描计数、`Controller::sleep`、NHI / HAL 睡眠各步 | 仅 `-tbxdiag` | 只记录，不改行为 |
 
 只调用、不挂钩的苹果函数包括 `IOThunderboltControlPath::completeCommand`、收发命令的访问函数、`IOThunderboltConfigReadCommand`
@@ -196,7 +196,7 @@ ICM 约需要 0.8 s。每次重试前，把 NHI 端口（由 `getNHIPort()` 取�
 | `Root Switch Retries` | 开机重试 |
 | `Command Timeouts Restored` | 恢复成 100 ms 的命令数：macOS 26 上大于 0，macOS 15 上为 0 |
 | `Bridge`、`Bridge Peers`、`Bridge Path Up`、`Bridge Fast` | 网桥：是否开启、ICM 报告的电脑数、数据通道是否已批准、`tbxfast` |
-| 其余 `Bridge …`（仅 `-tbxbridge`） | 网桥计数：事件、代答、UUID 转换、批准、拆除、通道重置、省掉的绑定 |
+| 其余 `Bridge …`（仅 `-tbxbridge`） | 网桥计数：事件、代答、UUID 转换、批准、拆除、通道重置、省掉的绑定和映射器查找 |
 | `Log` | 最近 256 行生命周期日志 |
 | `Trace` | 最近 1024 个包（仅 `-tbxdiag` / `-tbxdbg`），用 `tools/tbxtrace.py` 解码 |
 
@@ -217,15 +217,17 @@ ICM 约需要 0.8 s。每次重试前，把 NHI 端口（由 `getNHIPort()` 取�
 
 **早已存在的连接。** 开机时已经接着另一台电脑的，对方可能以为自己还登录着，不再登录。插件在苹果开始工作之前，把那个接口的通道关开一次，
 而且只在 ICM 报告接口上直接连着电脑时才做，接着的硬盘不会碰。关机再开机后，固件会标记这种连接（`link_info` 0x0301），重启后则不标记（0x0001），
-所以开机时不要求有标记，唤醒时要求。
+所以开机时不要求有标记，唤醒时要求。真正关通道之前再核对一次：对方还是同一台，中间没有睡眠过；之后如果有通道打不开，就不使用这个连接。
 
 **线程。** `AppleThunderboltIP` 在控制器的 command gate 里运行，而 ICM 命令也需要它。所以挂钩里只记下路径，50 ms 后由 thread call 批准；
 拆除路径只用邮箱，当场完成。
 
-**发送。** 内核采样显示，苹果的一个线程一直占满，每帧 2.5 µs，其中四分之一用于复制数据。通道接通期间省掉两步：
+**发送和接收。** 内核采样显示，苹果用一个线程发送，一直占满，每帧 2.5 µs，其中四分之一用于复制数据；用另一个线程接收，12.3 Gb/s 时有 85% 的时间在忙。
+通道接通期间省掉下面几步（括号里是 `tbxfast` 的位）：
 
-- `bindToMapper()` 只需把命令和 IOMMU 映射器绑定一次，它用"映射器为空"判断还没绑过。没有 IOMMU 时映射器永远为空，于是每帧都新建一个
+- `bindToMapper()`（发送是 1，接收是 4）只需把命令和 IOMMU 映射器绑定一次，它用"映射器为空"判断还没绑过。没有 IOMMU 时映射器永远为空，于是每帧都新建一个
   `IODMACommand`。现在已经有的就继续用，和 Mac 上一样。
-- 一个发送队列由 16 个优先级队列组成，每帧要给它们各上两次锁。现在不上锁就能认出空队列。
+- （2）一个发送队列由 16 个优先级队列组成，每帧要给它们各上两次锁。现在不上锁就能认出空队列。
+- （8）每次绑定之前，队列都到注册表里查找映射器。查不到就记住这个队列没有，直到有路径接通或断开；查到的从不记。
 
 接收方向保留端到端流量控制，避免对方发来的数据超过缓冲。

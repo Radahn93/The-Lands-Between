@@ -44,16 +44,24 @@
 //      credit. The receive ring keeps it: that is what stops the peer from sending more than we have buffers for.
 //
 //   9. Speed again: one thread of Apple's sends everything, frame by frame, and is busy all the time (samples of
-//      2026-12-28, Windows peer: 2.5 us per frame, a quarter of that for copying the data). Two things that it does
-//      for every frame lead to nothing here and are left out while a path is up; boot-arg tbxfast=<bits>. Measured
-//      by switching them while data was flowing: 12.3 Gb/s without, 15.3 with both.
+//      2026-12-28, Windows peer: 2.5 us per frame, a quarter of that for copying the data). Another one receives, busy
+//      85 % of the time at 12.3 Gb/s (2026-12-29, Linux peer). Some of what they do for every frame leads to nothing
+//      here and is left out while a path is up; each has its bit in boot-arg tbxfast. Measured with a Linux peer by
+//      switching them while data was flowing (2026-12-29): sending 10.9 Gb/s without, 14.7 with all three that
+//      concern it, 13.3 to 13.6 with any one missing; receiving stays at 12 Gb/s, with 99 % of a core in the kernel
+//      instead of 141 %.
 //      FastBind: a command is bound to the IOMMU mapper once, but "not bound yet" and "no mapper" look the same to
 //      Apple, so without an IOMMU each frame gets a new IODMACommand. The one it has is as good: it is made nowhere
 //      else, and with an IOMMU, as in every Mac, it is kept as well.
 //      FastQueues: a transmit queue consists of 16 queues by priority, each looked at under its own lock, all of
 //      them twice per frame. An empty one is now seen without the lock.
-//      Tried and dropped, no gain: remembering that there is no mapper; writing the producer index without the
-//      register read that Apple adds to every register write.
+//      FastRxBind: the same as FastBind for the buffers that are given back to the receive ring, 22 % of the
+//      receiving thread's work.
+//      FastMapper: before binding, the queue asks for the mapper, a search through the registry (16 % of the work
+//      when receiving, 12 % when sending). If there is none, that is remembered until a path comes or goes. An
+//      earlier try hooked IOThunderboltController::copyMapper(), which nobody calls for this: no gain, no wonder.
+//      Tried and dropped, no gain: writing the producer index without the register read that Apple adds to every
+//      register write.
 //
 //  Layouts and order follow Linux icm.c / xdomain.c / net/thunderbolt; OpenUSB4 (github.com/yuanshuai2017)
 //  reports the same sequence working on this controller. No code was taken from either.
@@ -96,7 +104,8 @@ struct Peer {
 	bool     byApple;                              // the peer addresses us by apple[], so that stays as it is
 	Lane     tx, rx;
 	uint32_t gen;                                  // moves whenever a path or the peer changes
-	bool     approving, approved;
+	bool     busy;                                 // a run of bridgeThread() waits for the firmware: the others keep off
+	bool     approved;
 	bool     drop;                                 // the firmware may still have a path nobody wants
 	uint8_t  dropTries;                            // failed attempts to take it down
 	uint8_t  tries;
@@ -112,12 +121,17 @@ static thread_call_t gBridgeTimer = nullptr;       // same work, for askAt: must
 // Item 9: connectors whose path is up. Written under g.lock, read without it for every frame.
 static volatile uint32_t gPathsUp = 0;
 
+// Item 9: the queue that was told last that there is no mapper, [1] for receiving. Forgotten with every change of
+// a path, so a new queue at the same address asks again.
+static const void *volatile gNoMapper[2];
+
 static bool fast(uint32_t bit) { return (g.bridgeFast & bit) && gPathsUp; }
 
 // Caller holds g.lock.
 static void setApproved(Peer &p, bool yes) {
 	const uint32_t bit = 1U << (&p - gPeer);
 	p.approved = yes;
+	gNoMapper[0] = gNoMapper[1] = nullptr;
 	gPathsUp = yes ? gPathsUp | bit : gPathsUp & ~bit;
 }
 
@@ -150,6 +164,8 @@ static bool peerLeaves(Peer &p) {
 	p.up = p.held = false;
 	p.drop |= hot;
 	setApproved(p, false);
+	if (p.retrain == Peer::Wanted)                 // meant for this connection, not for what is plugged in next
+		p.retrain = Peer::NotNeeded;
 	p.tries = 0;
 	p.gen++;
 	return hot;
@@ -259,8 +275,9 @@ static void peerConnected(const uint8_t *wire) {
 			moved |= peerLeaves(o);
 	const bool same = memcmp(p.remote, n.remote, sizeof(n.remote)) == 0;
 	const bool first = !(p.remote[0] | p.remote[1] | p.remote[2] | p.remote[3]);
-	if (!(same && p.up && p.route == route)) {
-		if (p.up)
+	const bool here = p.up || p.held, again = same && here && p.route == route;
+	if (!again) {
+		if (here)
 			peerLeaves(p);
 		if (!same && !first)
 			p.tx = p.rx = Lane {};             // paths to somebody else
@@ -271,7 +288,7 @@ static void peerConnected(const uint8_t *wire) {
 	}
 	if (old && p.retrain == Peer::NotNeeded)
 		p.retrain = Peer::Wanted;
-	p.held = p.retrain == Peer::Wanted;
+	p.held = p.retrain == Peer::Wanted || (again && p.held);    // reported twice: a reset under way goes on
 	p.up = !p.held;
 	p.askAt = 0;
 	p.route = route;
@@ -289,14 +306,18 @@ static void peerConnected(const uint8_t *wire) {
 
 // deviceDepth: a device appeared there (1 = right at the connector). 0 = the peer itself left; the event
 // names it, and like Linux we go by that: the news about the old peer may come after the new one is here.
+// Unlike Linux also by the link, if there is one: the same computer may be at the other connector by now.
 static void peerGone(uint32_t link, uint32_t deviceDepth, const uint8_t *uuid = nullptr) {
+	const int at = connectorOf(link);
+	if (at < 0 && !uuid)
+		return;                                    // could be any of them
 	bool work = false;
 	IOSimpleLockLock(g.lock);
 	for (uint32_t c = 0; c < kConnectors; c++) {
 		Peer &p = gPeer[c];
 		if (!(p.up || p.held) || (deviceDepth && deviceDepth < depthOf(p.route)))
 			continue;
-		if (uuid ? memcmp(p.remote, uuid, sizeof(p.remote)) != 0 : link && (int)c != connectorOf(link))
+		if ((uuid && memcmp(p.remote, uuid, sizeof(p.remote)) != 0) || (at >= 0 && (int)c != at))
 			continue;
 		work |= peerLeaves(p);
 	}
@@ -316,8 +337,8 @@ void bridgeNoteEvent(const uint8_t *wire, uint32_t len) {
 			break;
 		case ICM_EVENT_XDOMAIN_DISCONNECTED:
 			if (len >= sizeof(IcmFrEventXDomainDisconnected))
-				peerGone(0, 0, wire + offsetof(IcmFrEventXDomainDisconnected, remote_uuid));
-			else
+				peerGone(linkOf(rdBE(wire + 4) >> 16), 0, wire + offsetof(IcmFrEventXDomainDisconnected, remote_uuid));
+			else if (len >= 8)                     // without the CRC: a header alone names nobody
 				peerGone(linkOf(rdBE(wire + 4) >> 16), 0);
 			break;
 		case ICM_EVENT_DEVICE_CONNECTED:
@@ -332,6 +353,14 @@ void bridgeNoteEvent(const uint8_t *wire, uint32_t len) {
 		default:
 			break;
 	}
+}
+
+// Is the peer whose lanes are about to be switched off still the one that was put on hold?
+bool bridgeHolds(uint32_t connector, uint32_t epoch) {
+	IOSimpleLockLock(g.lock);
+	const bool yes = gPeer[connector].held && g.powerEpoch == epoch;
+	IOSimpleLockUnlock(g.lock);
+	return yes;
 }
 
 static bool peerAt(uint64_t route, Peer *out) {
@@ -544,9 +573,9 @@ void bridgePathDeactivating(Path *path) {
 		arm(kDropRetryMs);
 }
 
-// Item 8.
+// Item 8. Without the ICM in charge the network is Apple's alone.
 bool bridgeTxFlowControl(bool wanted) {
-	if (!wanted || g.bridgeTxE2E)
+	if (!wanted || g.bridgeTxE2E || !g.translate)
 		return wanted;
 	logLine("bridge: end-to-end flow control left off for the transmit ring");
 	return false;
@@ -558,6 +587,26 @@ bool bridgeBound(TxCommand *cmd, const void *mapper) {
 		return false;
 	g.stats.xdFastBinds++;
 	return true;
+}
+
+bool bridgeBound(RxCommand *cmd, const void *mapper) {
+	if (mapper || !fast(FastRxBind) || !g.fn.rxGetDMACommand || !g.fn.rxGetDMACommand(cmd))
+		return false;
+	g.stats.xdFastRxBinds++;
+	return true;
+}
+
+// Item 9. Before a queue looks for its mapper. True: it has none.
+bool bridgeNoMapper(const void *queue, bool receive) {
+	if (!queue || queue != gNoMapper[receive] || !fast(FastMapper))
+		return false;
+	g.stats.xdFastMapper[receive]++;
+	return true;
+}
+
+void bridgeMapperSeen(const void *queue, bool receive, const void *mapper) {
+	if (!mapper && fast(FastMapper))
+		gNoMapper[receive] = queue;
 }
 
 // Item 9. IOThunderboltCommandQueue::dequeueCommand() takes the lock (+0x20) and then the first entry of the list
@@ -613,10 +662,11 @@ static void bridgeThread(thread_call_param_t, thread_call_param_t) {
 			const uint32_t epoch = g.powerEpoch;
 			IOSimpleLockLock(g.lock);
 			Peer &p = gPeer[c];
-			if (p.approving) {
+			if (p.busy) {
 				// another run of this thread is waiting for the firmware and looks again afterwards
 			} else if (p.drop) {
 				p.drop = false;
+				p.busy = true;                     // two steps: an approval in between would be undone by the second
 				act = Disconnect;
 			} else if (p.held && p.retrain == Peer::Wanted) {
 				p.retrain = Peer::Done;
@@ -626,7 +676,7 @@ static void bridgeThread(thread_call_param_t, thread_call_param_t) {
 				act = AskAgain;
 			} else if (p.up && p.tx.path && p.rx.path && !p.approved && p.tries < kApproveTries) {
 				act = Approve;
-				p.approving = true;
+				p.busy = true;
 				p.tries++;
 				gen = p.gen;
 				rq.hdr.code = ICM_APPROVE_XDOMAIN;
@@ -646,6 +696,7 @@ static void bridgeThread(thread_call_param_t, thread_call_param_t) {
 				IOReturn r = icmDisconnectXDomain(c);
 				g.stats.xdDisconnects++;
 				IOSimpleLockLock(g.lock);
+				p.busy = false;
 				const bool again = g.powerEpoch == epoch && dropFailed(p, r);
 				IOSimpleLockUnlock(g.lock);
 				TBXLOG("bridge: stale path on connector %u taken down -> 0x%x%s", c, r, again ? ", trying again" : "");
@@ -661,18 +712,18 @@ static void bridgeThread(thread_call_param_t, thread_call_param_t) {
 				continue;
 			}
 			if (act == Retrain) {
-				IOReturn r = icmRetrainConnector(c);
+				IOReturn r = icmRetrainConnector(c, epoch);
 				IOSimpleLockLock(g.lock);
 				if (g.powerEpoch != epoch) {       // slept meanwhile: what is noted now belongs to the wake
 					IOSimpleLockUnlock(g.lock);
 					TBXLOG("bridge: lanes of connector %u off and on overtaken by sleep -> 0x%x", c, r);
 					continue;
 				}
-				// Nothing was changed and the peer is still there: use the connection as it is.
-				const bool asIs = r != kIOReturnSuccess && p.held;
+				// The lanes are on and the peer never left: use the connection as it is.
+				const bool asIs = r != kIOReturnSuccess && r != kIOReturnOffline && p.held;
 				if (asIs)
 					p.up = true;
-				else if (!p.up)
+				else if (!p.up && r != kIOReturnAborted)
 					p.askAt = nowNs() + kReportAgainMs * 1000000ULL;
 				p.held = false;
 				IOSimpleLockUnlock(g.lock);
@@ -688,7 +739,7 @@ static void bridgeThread(thread_call_param_t, thread_call_param_t) {
 
 			IOReturn r = icmApproveXDomain(&rq);
 			IOSimpleLockLock(g.lock);
-			p.approving = false;
+			p.busy = false;
 			const bool current = p.gen == gen;
 			if (r == kIOReturnSuccess) {
 				setApproved(p, current);

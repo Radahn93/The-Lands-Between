@@ -379,6 +379,28 @@ static void *wrapQueueDequeue(void *queue) {
 	return bridgeQueueEmpty(queue) ? nullptr : FunctionCast(wrapQueueDequeue, g.org.queueDequeue)(queue);
 }
 
+// Once per received frame, when its buffer goes back to the ring.
+static IOReturn wrapRxBindToMapper(RxCommand *cmd, void *mapper) {
+	return bridgeBound(cmd, mapper) ? kIOReturnSuccess : FunctionCast(wrapRxBindToMapper, g.org.rxBindToMapper)(cmd, mapper);
+}
+
+// Once per frame before binding. The result carries a reference, so only "none" can be given again.
+static void *wrapTxQueueMapper(const void *queue) {
+	if (bridgeNoMapper(queue, false))
+		return nullptr;
+	void *mapper = FunctionCast(wrapTxQueueMapper, g.org.txQueueMapper)(queue);
+	bridgeMapperSeen(queue, false, mapper);
+	return mapper;
+}
+
+static void *wrapRxQueueMapper(const void *queue) {
+	if (bridgeNoMapper(queue, true))
+		return nullptr;
+	void *mapper = FunctionCast(wrapRxQueueMapper, g.org.rxQueueMapper)(queue);
+	bridgeMapperSeen(queue, true, mapper);
+	return mapper;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Diagnostics (logging only; every wrapper calls the original unchanged)
 // ---------------------------------------------------------------------------------------------
@@ -773,6 +795,14 @@ static void onIOTBFLoaded(void *, KernelPatcher &patcher, size_t index, mach_vm_
 				routeEach(patcher, index, address, size, &queue, 1);
 			else
 				logLine("hook %s left out: unknown code", queue.symbol);
+			g.fn.rxGetDMACommand = reinterpret_cast<decltype(g.fn.rxGetDMACommand)>(patcher.solveSymbol(index, "__ZN27IOThunderboltReceiveCommand13getDMACommandEv"));
+			patcher.clearError();
+			KernelPatcher::RouteRequest more[] {
+				{"__ZNK26IOThunderboltTransmitQueue10copyMapperEv", wrapTxQueueMapper, g.org.txQueueMapper},
+				{"__ZNK25IOThunderboltReceiveQueue10copyMapperEv", wrapRxQueueMapper, g.org.rxQueueMapper},
+				{"__ZN27IOThunderboltReceiveCommand12bindToMapperE11OSSharedPtrI8IOMapperE", wrapRxBindToMapper, g.org.rxBindToMapper},
+			};
+			routeEach(patcher, index, address, size, more, g.fn.rxGetDMACommand ? arrsize(more) : arrsize(more) - 1);
 		}
 		TBXLOG("Thunderbolt networking (-tbxbridge, experimental): %s", ok ? "on" : "not available, off");
 	}

@@ -688,7 +688,8 @@ static IOReturn hostPort(bool write, uint32_t port, uint32_t offset, uint32_t *v
 // Linux icm_reset_phy_port(): both lanes off and on again, as if the cable had been pulled for a moment.
 // Only when both are up. Linux gives up at the first error; here lanes that may be off are switched on again
 // in any case, because a connector left off would stay dead until the next power cycle.
-IOReturn icmRetrainConnector(uint32_t connector) {
+// kIOReturnAborted: nothing was changed, the peer left or the computer slept. kIOReturnOffline: a lane stayed off.
+IOReturn icmRetrainConnector(uint32_t connector, uint32_t epoch) {
 	const uint32_t port[2] {2 * connector + 1, 2 * connector + 2};
 	uint32_t was[2] {};
 	for (int i = 0; i < 2; i++) {
@@ -705,6 +706,11 @@ IOReturn icmRetrainConnector(uint32_t connector) {
 		TBXLOG("connector %u: lanes 0x%08x 0x%08x not both up, left alone", connector, was[0], was[1]);
 		return kIOReturnNotReady;
 	}
+
+	// Reading may have taken seconds, and by now a disk may be there instead. Not asked again for the second lane:
+	// the firmware reports the peer as gone as soon as the first one is off.
+	if (!bridgeHolds(connector, epoch))
+		return kIOReturnAborted;
 
 	IOReturn ret = kIOReturnSuccess;
 	for (int i = 0; i < 2 && ret == kIOReturnSuccess; i++) {
@@ -725,7 +731,7 @@ IOReturn icmRetrainConnector(uint32_t connector) {
 		}
 		if (on != kIOReturnSuccess) {
 			TBXLOG("connector %u: lane %u could not be switched on again: 0x%x", connector, port[i], on);
-			ret = on;
+			ret = kIOReturnOffline;
 		}
 	}
 	return ret;
@@ -1017,6 +1023,9 @@ static void publishThread(thread_call_param_t, thread_call_param_t) {
 		setNum(d, "Bridge Approve Failures", g.stats.xdApproveFailures);
 		setNum(d, "Bridge Disconnects", g.stats.xdDisconnects);
 		setNum(d, "Bridge Fast Binds", g.stats.xdFastBinds);
+		setNum(d, "Bridge Fast RX Binds", g.stats.xdFastRxBinds);
+		setNum(d, "Bridge Fast TX Mapper", g.stats.xdFastMapper[0]);
+		setNum(d, "Bridge Fast RX Mapper", g.stats.xdFastMapper[1]);
 		setNum(d, "Bridge Fast", g.bridgeFast);
 		setNum(d, "Bridge Retrains", g.stats.xdRetrains);
 		setNum(d, "Bridge NHI Port Fixes", g.stats.xdPortFixes);
