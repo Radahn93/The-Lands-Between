@@ -228,7 +228,7 @@ by more, so small differences mean nothing.
 **Between two computers** ([Thunderbolt networking](#thunderbolt-networking-experimental)): `iperf3`, one 20 Gb/s lane, MTU
 65518 on the Mac. The other computer is the same notebook in both columns.
 
-| Gb/s | Windows 10, 0.3.0 | Ubuntu (Linux 7.0), 0.3.2 |
+| Gb/s | Windows 10 22H2 (build 19045), 0.3.0 | Ubuntu (Linux 7.0), 0.3.2 |
 |---|---|---|
 | Mac → notebook, 1 connection | – | 13.4 and 14.1 |
 | Mac → notebook, 4 connections | 10 to 12.6 | 13.5 and 13.7 |
@@ -240,6 +240,17 @@ by more, so small differences mean nothing.
 The columns differ mainly because of the other system, not because of the version: in an earlier session 0.3.1 and Ubuntu
 reached 14.6, 14.1 and 15.3 Gb/s in the first three rows and 12.4 Gb/s from the notebook with one connection. The speed
 with Windows has not been measured again since 0.3.0.
+
+Why Windows is slower, as far as it is known:
+
+- **Windows → Mac:** the limit is on the Windows side. The same notebook with Ubuntu sends 12.3 Gb/s with the same command.
+  Nothing was lost on the way, and in a recording with a test build of 0.3.0 half of the times the Mac looked for new data
+  there was none.
+- **Mac → Windows:** the Mac sends equally fast to both, about 15 Gb/s with UDP. With TCP about 10,000 packets had to be sent
+  again within 10 s, with Ubuntu at most 402. Sending has no flow control, so presumably the Windows side did not keep up;
+  where exactly the packets are lost has not been found.
+- **Not known** is which part of Windows is responsible. It was an everyday installation with other programs running, Ubuntu
+  was started fresh from a USB stick, so other Windows computers may do better.
 
 **What 0.3.2 changes**, compared within one session with Ubuntu. The UDP and receiving rows were switched while data was
 flowing (3 s each, two rounds), the TCP sending rows are two runs of 10 s each.
