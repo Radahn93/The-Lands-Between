@@ -10,6 +10,8 @@
 **The Lands Between（交界地）** 是 **TBICMBridge** 的家。TBICMBridge 是一个 Lilu 插件：让 macOS 自带的雷电驱动跑在
 Intel Alpine Ridge 控制器上，同时控制器的固件连接管理器（ICM）继续掌控硬件。
 
+你的硬件不一样？这个问题是怎么找出来、怎么解决的，已经写成一份可以照着做的指南：[做成你自己的 kext](docs/METHOD.zh-CN.md)。
+
 > [!WARNING]
 > 实验性的内核扩展，只在一台机器上开发和测试过。它在运行时挂钩苹果的内核代码。试用前请先把能用的 EFI 备份到 U 盘。
 
@@ -19,6 +21,7 @@ Intel Alpine Ridge 控制器上，同时控制器的固件连接管理器（ICM�
 - [问题所在](#问题所在)
 - [解决思路](#解决思路)
 - [研发思路](#研发思路)
+- [做成你自己的 kext](#做成你自己的-kext)
 - [当前状态](#当前状态)
 - [雷雳网桥（实验）](#雷雳网桥实验)
 - [速度](#速度)
@@ -97,6 +100,19 @@ flowchart LR
    0.2.4 已修复。
 
 技术参考（挂钩表、转译规则、睡眠时序、开机注入链）见 [docs/DESIGN.zh-CN.md](docs/DESIGN.zh-CN.md)。
+
+## 做成你自己的 kext
+
+这个 kext 只适合一台电脑，得到它的方法却适合很多台。[docs/METHOD.zh-CN.md](docs/METHOD.zh-CN.md) 教你查清苹果的驱动为什么在
+**你的**硬件上停住，再把答案做成你自己的 kext：
+
+- 哪些结果只属于这台 NUC，哪些不是；
+- 背后的思路：找出在你的硬件上不成立的那个前提，用最小的改动让它成立；
+- 从"不能用"到一个经过检查的驱动，一共十步，附命令；
+- [`examples/MyWatch`](examples/MyWatch/MyWatch.cpp)：一个只观察、不改动的小 kext，可以从它开始写；
+- 走过的弯路、怎样和 AI 一起做，以及一张测试记录表。
+
+代码采用 BSD 3-Clause 许可：需要什么就拿什么，保留版权声明，也欢迎告诉我们你发现了什么。
 
 ## 当前状态
 
@@ -338,8 +354,8 @@ tools/                collect.sh（收集报告）、tbxtrace.py（轨迹解码�
                       check26.py（对照某个 macOS 版本核对符号）
                       网桥：peer.py（状态）、speed.py（测速）、bridge-mtu.sh（每次开机设置大包）、
                       xdtrace.py / ringtrace.py / cpuprofile.py（苹果的跟踪点、收发环占用、内核采样，需要 sudo）
-docs/                 DEVELOPMENT（研发过程）、DESIGN（技术参考），中英两版
-examples/             OpenCore 配置片段和测试机的 config.plist（已去掉机器标识）
+docs/                 METHOD（做成你自己的 kext）、DEVELOPMENT（研发过程）、DESIGN（技术参考），中英两版
+examples/             MyWatch（写自己的 kext 的起点）、OpenCore 配置片段和测试机的 config.plist（已去掉机器标识）
 ```
 
 ## 参与贡献

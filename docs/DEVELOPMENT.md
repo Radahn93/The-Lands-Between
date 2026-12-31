@@ -6,7 +6,8 @@ This document explains the reasoning behind TBICMBridge, the kext at the heart o
 in the order the problems were solved: how
 the failure was located, how Apple's code was made readable, why the hooks sit where they do, and
 how each test round on real hardware changed the driver. The technical reference is
-[DESIGN.md](DESIGN.md); the list of changes per version is in the [CHANGELOG](../CHANGELOG.md).
+[DESIGN.md](DESIGN.md); the list of changes per version is in the [CHANGELOG](../CHANGELOG.md). To do the same on your own
+hardware, start with [METHOD.md](METHOD.md).
 
 Addresses quoted below are unslid addresses from the macOS 15.8.3 (24H241) boot kernel collection.
 They are for orientation only; the driver resolves everything by symbol name.

@@ -4,6 +4,7 @@ English | [简体中文](#简体中文)
 
 | File | What it is |
 |---|---|
+| [`MyWatch/MyWatch.cpp`](MyWatch/MyWatch.cpp) | A small kext that only watches one Apple function: the starting point for your own. How to build it: [docs/METHOD.md](../docs/METHOD.md#4-your-own-kext-from-this-repository). Not started on hardware yet. |
 | [`Kernel-Add-snippet.plist`](Kernel-Add-snippet.plist) | The one `Kernel → Add` entry TBICMBridge needs. Put it right after `Lilu.kext`. |
 | [`NUC8i5BEK/config.plist`](NUC8i5BEK/config.plist) | The complete OpenCore `config.plist` of the test machine (Intel NUC8i5BEK, SMBIOS `Macmini8,1`) as used with macOS 15.8.3, for reference. |
 
@@ -30,6 +31,7 @@ About `NUC8i5BEK/config.plist`:
 
 | 文件 | 说明 |
 |---|---|
+| [`MyWatch/MyWatch.cpp`](MyWatch/MyWatch.cpp) | 一个只观察苹果某个函数的小 kext，写自己的 kext 可以从它开始。编译方法见 [docs/METHOD.zh-CN.md](../docs/METHOD.zh-CN.md#4-从这个仓库做出你自己的-kext)。还没有在真机上启动过。 |
 | [`Kernel-Add-snippet.plist`](Kernel-Add-snippet.plist) | TBICMBridge 需要的那一条 `Kernel → Add`，放在 `Lilu.kext` 之后。 |
 | [`NUC8i5BEK/config.plist`](NUC8i5BEK/config.plist) | 测试机（Intel NUC8i5BEK，SMBIOS `Macmini8,1`）在 macOS 15.8.3 上使用的完整 OpenCore `config.plist`，供参考。 |
 

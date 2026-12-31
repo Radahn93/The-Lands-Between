@@ -4,7 +4,7 @@
 
 这份文档按解决问题的顺序，说明 The Lands Between 的核心 kext TBICMBridge 背后的思路：怎样找到故障点，怎样让苹果的代码变得可读，钩子为什么挂在现在的位置，
 以及每一轮真机测试怎样改变了驱动。技术参考见 [DESIGN.zh-CN.md](DESIGN.zh-CN.md)，各版本的改动见
-[更新日志](../CHANGELOG.zh-CN.md)。
+[更新日志](../CHANGELOG.zh-CN.md)。想在自己的硬件上照着做，请从 [METHOD.zh-CN.md](METHOD.zh-CN.md) 开始。
 
 文中引用的地址都是 macOS 15.8.3（24H241）启动内核集合里未加 slide 的地址，只用于对照；驱动里一律按符号名解析。
 

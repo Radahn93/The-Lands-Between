@@ -8,6 +8,18 @@
 `0.1.0` 是第一个正式版。之前的版本统一记为 `0.1.0-pre.N` 预览版：它们是在测试机上开发时的内部测试构建，
 没有作为下载发布过。0.2.2 和 0.2.3 也是内部构建，改动并入 0.2.4；0.3.1 同样，并入 0.3.2。每一步的思路和依据见 [docs/DEVELOPMENT.zh-CN.md](docs/DEVELOPMENT.zh-CN.md)。
 
+## 未发布
+
+kext 本身没有改动。
+
+### 新增
+- [docs/METHOD.zh-CN.md](docs/METHOD.zh-CN.md)：本项目的研究方法，写成一份指南，供大家在别的硬件上做出自己的 kext。
+- [`examples/MyWatch`](examples/MyWatch/MyWatch.cpp)：一个只观察、不改动的小 kext，作为起点。能编译，还没有在真机上启动过。
+
+### 修复
+- `tools/kcextract.py` 处理 macOS 26 的 IOThunderboltFamily 时会报错退出，因为它的文件头里放不下另外两个段。现在文件头移到代码前面，
+  地址不变；macOS 15.8.3 的输出和以前相同。
+
 ## 0.3.2 — 2026-12-30
 
 发送更快，接收更省 CPU，并修复一次独立审查在网桥代码里发现的问题。改动都只与 `-tbxbridge` 有关。包含内部构建 0.3.1。

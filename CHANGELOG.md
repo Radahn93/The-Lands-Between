@@ -11,6 +11,20 @@ internal test builds made while the driver was being developed on the test machi
 published as downloads. The same goes for 0.2.2 and 0.2.3, whose changes are part of 0.2.4, and for 0.3.1, which is part of
 0.3.2. The reasoning behind each step is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
+## Unreleased
+
+The kext itself has not changed.
+
+### Added
+- [docs/METHOD.md](docs/METHOD.md): a guide to the method behind this project, for making a kext of your own on other hardware.
+- [`examples/MyWatch`](examples/MyWatch/MyWatch.cpp): a small kext that only watches, as a starting point. It builds; it has not been
+  started on hardware.
+
+### Fixed
+- `tools/kcextract.py` stopped with an error for IOThunderboltFamily of macOS 26, because its header has no room for two more
+  segments. The header now moves in front of the code. Addresses do not change, and the output for macOS 15.8.3 is the same as
+  before.
+
 ## 0.3.2 — 2026-12-30
 
 Faster sending, less CPU time when receiving, and fixes from an independent review of the networking code. Everything here

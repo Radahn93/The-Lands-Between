@@ -1,5 +1,7 @@
 # Extract one kext from an x86_64 macOS kernel collection (MH_FILESET) into a standalone
 # MH_KEXT_BUNDLE with chained fixups applied (pointers become plain absolute addresses).
+#   python3 tools/kcextract.py <BootKernelExtensions.kc> <existing output folder> <bundle id> [<bundle id> ...]
+# The output is Apple's code: use it to read, do not publish it.
 import struct, sys, json
 LC_SEGMENT_64=0x19; LC_SYMTAB=0x2; LC_DYSYMTAB=0xb; LC_FILESET_ENTRY=0x80000035; LC_DYLD_CHAINED_FIXUPS=0x80000034
 def hdr_lcs(d, off):
@@ -57,11 +59,12 @@ def entry_symbols(d, fo):
                 name=d[stroff+strx:d.index(b'\0',stroff+strx)].decode('latin1')
                 syms.append((name,typ,sect,desc,val))
     return syms
-def extract(d, name, out, fixmap, extsyms=()):
+def extract(d, name, out, fixmap, extsyms=(), pad=0):
+    """pad: room in front of the first segment, for kexts whose header has no space for two more segments"""
     E=entries(d); vm0,fo0=E[name]
     H,L=hdr_lcs(d,fo0); S=segs_of(d,L)
     # layout new file
-    newfo={}; cur=0; blobs=[]
+    newfo={}; cur=pad; blobs=[]
     for s in S:
         if s['name']=='__LINKEDIT': continue
         if s['fs']==0: newfo[s['name']]=0; continue
@@ -106,6 +109,8 @@ def extract(d, name, out, fixmap, extsyms=()):
                 seg=[s for s in S if s['name']==sname][0]
                 delta=newfo[sname]-seg['fo'] if seg['fs'] else 0
                 struct.pack_into('<Q',lc,40,newfo[sname])
+                if pad and seg['fo']==fo0:   # the header moves one page down, the code keeps its address
+                    struct.pack_into('<QQQQ',lc,24,seg['vm']-pad,seg['vs']+pad,0,seg['fs']+pad)
                 for k in range(nsect):
                     q=72+80*k; off=struct.unpack_from('<I',lc,q+48)[0]; flags=struct.unpack_from('<I',lc,q+64)[0]
                     if off and (flags&0xff) not in (1,0xc,0x12): struct.pack_into('<I',lc,q+48,off+delta)
@@ -122,7 +127,8 @@ def extract(d, name, out, fixmap, extsyms=()):
     # two zerofill segments covering the rest of the KC so calls into the kernel / other kexts get names
     lo=min(x['vm'] for x in S if x['name']!='__LINKEDIT'); hi=max(x['vm']+x['vs'] for x in S if x['name']!='__LINKEDIT')
     nsect_before=sum(struct.unpack_from('<I',lc,64)[0] for lc in keep if struct.unpack_from('<I',lc,0)[0]==LC_SEGMENT_64)
-    ranges=[('__KC_LO',0xffffff8000100000,lo),('__KC_HI',hi,0xffffff8003350000)]
+    end=[x['vm'] for x in S if x['name']=='__LINKEDIT'][0]
+    ranges=[('__KC_LO',0xffffff8000100000,lo-pad),('__KC_HI',hi,end)]
     extra=bytearray(); esyms=bytearray(); idx=nsect_before
     for nm,a,b in ranges:
         idx+=1
@@ -148,7 +154,10 @@ def extract(d, name, out, fixmap, extsyms=()):
             struct.pack_into('<QQ',lc,40,le_fo,len(le)); struct.pack_into('<Q',lc,32,(len(le)+0xfff)&~0xfff)
     lcbytes=b''.join(keep)
     first_sect=min(struct.unpack_from('<I',lc,72+80*k+48)[0] for lc in segl for k in range(struct.unpack_from('<I',lc,64)[0]) if struct.unpack_from('<I',lc,72+80*k+48)[0])
-    assert 32+len(lcbytes)<=first_sect, ('lc grow',len(lcbytes),first_sect)
+    if 32+len(lcbytes)>first_sect:   # IOThunderboltFamily in macOS 26
+        assert not pad and lo==vm0, ('lc grow',len(lcbytes),first_sect)
+        return extract(d,name,out,fixmap,extsyms,0x1000)
+    if pad: hdrblob=bytearray(pad); blobs.insert(0,(0,None,hdrblob))
     struct.pack_into('<IiiIIIII',hdrblob,0,H['magic'],H['cpu'],H['sub'],H['ft'],len(keep),len(lcbytes),H['flags'],0)
     hdrblob[32:32+max(H['size'],len(lcbytes))]=b'\0'*max(H['size'],len(lcbytes)); hdrblob[32:32+len(lcbytes)]=lcbytes
     f=bytearray(le_fo+len(le))
