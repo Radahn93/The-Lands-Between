@@ -33,6 +33,7 @@
 #include <kern/clock.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/IODeviceTreeSupport.h>
+#include <sys/sysctl.h>
 
 #include "tbx.hpp"
 
@@ -57,6 +58,25 @@ static KernelPatcher::KextInfo kexts[] {
 };
 static KernelPatcher::KextInfo &kextIOTBF = kexts[0];
 static KernelPatcher::KextInfo &kextNHI = kexts[1];
+
+// -tbxrtpc only: asked for separately, so without it Lilu never looks at the USB drivers for us.
+static const char *pathUsbHost[] {
+	"/System/Library/Extensions/IOUSBHostFamily.kext/Contents/MacOS/IOUSBHostFamily",
+};
+static const char *pathUsbXhci[] {
+	"/System/Library/Extensions/IOUSBHostFamily.kext/Contents/PlugIns/AppleUSBXHCIPCI.kext/Contents/MacOS/AppleUSBXHCIPCI",
+};
+static KernelPatcher::KextInfo kextsUsb[] {
+	{"com.apple.iokit.IOUSBHostFamily", pathUsbHost, arrsize(pathUsbHost), {true}, {}, KernelPatcher::KextInfo::Unloaded},
+	{"com.apple.driver.usb.AppleUSBXHCIPCI", pathUsbXhci, arrsize(pathUsbXhci), {true}, {}, KernelPatcher::KextInfo::Unloaded},
+};
+
+static const char *pathAcpi[] {
+	"/System/Library/Extensions/AppleACPIPlatform.kext/Contents/MacOS/AppleACPIPlatform",
+};
+static KernelPatcher::KextInfo kextAcpi[] {             // nothing of it is changed, two functions are called
+	{"com.apple.driver.AppleACPIPlatform", pathAcpi, arrsize(pathAcpi), {true}, {}, KernelPatcher::KextInfo::Unloaded},
+};
 
 // Unslid BootKC address of IOThunderboltControlPath::completeCommand, used only with -tbxdiag to turn
 // return addresses in the Log into addresses that match the extracted binaries. Exact for these two
@@ -107,6 +127,7 @@ static int wrapRescan(ConnManager *cm, void *arg) {
 
 static int wrapWakeScan(ConnManager *cm, void *arg) {
 	noteConnManager(cm);
+	rtpcNhiAwake();
 	if (g.hooksReady)
 		ensureIcmReady("wakeScan");
 	return FunctionCast(wrapWakeScan, g.org.wakeScan)(cm, arg);
@@ -114,6 +135,7 @@ static int wrapWakeScan(ConnManager *cm, void *arg) {
 
 static int wrapEarlyWakeScan(ConnManager *cm, void *arg) {
 	noteConnManager(cm);
+	rtpcNhiAwake();
 	if (g.hooksReady)
 		ensureIcmReady("earlyWakeScan");
 	return FunctionCast(wrapEarlyWakeScan, g.org.earlyWakeScan)(cm, arg);
@@ -365,9 +387,13 @@ static IOReturn wrapPathDeactivateSync(Path *path) {
 
 // Called while the queue is set up, before its ring exists. The receive queue has a function of its own.
 static IOReturn wrapTxQueueE2E(void *queue, bool enable) {
+	const bool requested = enable;
 	if (g.hooksReady && g.bridge)
 		enable = bridgeTxFlowControl(enable);
-	return FunctionCast(wrapTxQueueE2E, g.org.txQueueE2E)(queue, enable);
+	IOReturn r = FunctionCast(wrapTxQueueE2E, g.org.txQueueE2E)(queue, enable);
+	if (g.hooksReady && g.bridge)
+		logLine("trial: TX E2E requested %u passed %u -> 0x%x", (unsigned)requested, (unsigned)enable, r);
+	return r;
 }
 
 // Several times per frame, on the thread that sends. A smart pointer to a mapper is passed like a plain one.
@@ -400,6 +426,74 @@ static void *wrapRxQueueMapper(const void *queue) {
 	bridgeMapperSeen(queue, true, mapper);
 	return mapper;
 }
+
+// For experiments (0.4.0). debug.tbxtrial=<bits>: TrialBits. debug.tbxsnap=<tag>: take a snapshot, reads as the result of
+// the last one. debug.tbxsnapdata: all of them, raw.
+static int trialSysctl SYSCTL_HANDLER_ARGS {
+	int v = (int)g.trial;
+	const int e = sysctl_handle_int(oidp, &v, 0, req);
+	if (e || !req->newptr)
+		return e;
+	const IOReturn r = icmSetTrial((uint32_t)v);
+	schedulePublish();
+	return r == kIOReturnSuccess ? 0 : r == kIOReturnBusy ? EBUSY : r == kIOReturnBadArgument ? EINVAL : ENXIO;
+}
+static int snapSysctl SYSCTL_HANDLER_ARGS {
+	static int result = 0;
+	int v = result;
+	const int e = sysctl_handle_int(oidp, &v, 0, req);
+	if (e || !req->newptr)
+		return e;
+	result = icmSnap((uint32_t)v);
+	schedulePublish();
+	return 0;
+}
+static int snapDataSysctl SYSCTL_HANDLER_ARGS {
+	if (req->newptr)
+		return EPERM;
+	if (!beginSnapRead())
+		return EBUSY;
+	uint32_t words = 0;
+	int error = 0;
+	for (uint32_t i = 0; const uint32_t *w = snapSlot(i, &words); i++) {
+		error = SYSCTL_OUT(req, w, words * sizeof(uint32_t));
+		if (error)
+			break;
+	}
+	endSnapRead();
+	return error;
+}
+static int rtpcSysctl SYSCTL_HANDLER_ARGS {
+	int v = g.rtpc.result;
+	const int e = sysctl_handle_int(oidp, &v, 0, req);
+	if (e || !req->newptr)
+		return e;
+	const IOReturn r = rtpcTrial((uint32_t)v);
+	schedulePublish();
+	return r == kIOReturnSuccess ? 0 : r == kIOReturnBadArgument ? EINVAL : r == kIOReturnBusy ? EBUSY :
+	       r == kIOReturnUnsupported ? ENOTSUP : r == kIOReturnNotFound ? ENXIO : EAGAIN;
+}
+SYSCTL_PROC(_debug, OID_AUTO, tbxrtpc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, rtpcSysctl, "I",
+            "TBICMBridge: let Apple's drivers go idle once (1 USB-C, 2 Thunderbolt, 3 both, 7 both and cut the power, 8 only look); reads 1 running, 2 fine, 3 trouble, 4 refused, 5 chip lost");
+static int autoSysctl SYSCTL_HANDLER_ARGS {
+	int v = g.rtpc.automatic;
+	const int e = sysctl_handle_int(oidp, &v, 0, req);
+	if (e || !req->newptr)
+		return e;
+	if (v != 0 && v != 1)
+		return EINVAL;
+	rtpcSetAutomatic(v);
+	schedulePublish();
+	return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, tbxautocut, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, autoSysctl, "I",
+            "TBICMBridge: cut the chip's power by itself once the connector is empty after a computer (1 on, 0 off)");
+SYSCTL_PROC(_debug, OID_AUTO, tbxtrial, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, trialSysctl, "I",
+            "TBICMBridge: what is done differently for the next computer");
+SYSCTL_PROC(_debug, OID_AUTO, tbxsnap, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, snapSysctl, "I",
+            "TBICMBridge: read the host router's registers now");
+SYSCTL_PROC(_debug, OID_AUTO, tbxsnapdata, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, snapDataSysctl, "S,tbxsnap",
+            "TBICMBridge: the snapshots");
 
 // ---------------------------------------------------------------------------------------------
 // Diagnostics (logging only; every wrapper calls the original unchanged)
@@ -496,6 +590,7 @@ static void wrapNhiT3EarlySleep(void *nhi) {
 	FunctionCast(wrapNhiT3EarlySleep, g.org.nhiT3EarlySleep)(nhi);
 }
 static void wrapNhiT3Sleep(void *nhi) {
+	rtpcNhiSleeping(nhi);
 	logLine("sleep: NHIType3::sleep enter");
 	FunctionCast(wrapNhiT3Sleep, g.org.nhiT3Sleep)(nhi);
 	logLine("sleep: NHIType3::sleep exit");
@@ -555,12 +650,18 @@ static IOReturn wrapNhiWaitOk2Go2Sx(void *nhi) {
 	return r;
 }
 static IOReturn wrapNhiEnablePower(void *nhi, bool on) {
+	rtpcNhiPower(on);
 	logLine("sleep: NHIType3::enablePower(%d)", on);
 	return FunctionCast(wrapNhiEnablePower, g.org.nhiEnablePower)(nhi, on);
 }
 static void wrapNhiSetL1Enable(void *nhi, bool on) {
 	logLine("sleep: NHIType3::setL1Enable(%d)", on);
 	FunctionCast(wrapNhiSetL1Enable, g.org.nhiSetL1Enable)(nhi, on);
+}
+
+static IOReturn wrapXhcRtpc(void *xhc, uint32_t on) {
+	rtpcXhcPower(on);
+	return FunctionCast(wrapXhcRtpc, g.org.xhcRtpc)(xhc, on);   // finds no RTPC in this machine's ACPI: nothing happens
 }
 
 static size_t routeEach(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size,
@@ -696,9 +797,43 @@ static void onNHILoaded(KernelPatcher &patcher, size_t index, mach_vm_address_t 
 			{"__ZN26AppleThunderboltGenericHAL9lateSleepEv", wrapHalLateSleep, g.org.halLateSleep},
 		};
 		routeEach(patcher, index, address, size, reqs, arrsize(reqs));
+	} else if (g.rtpc.on) {
+		KernelPatcher::RouteRequest reqs[] {
+			{"__ZN24AppleThunderboltNHIType35sleepEv", wrapNhiT3Sleep, g.org.nhiT3Sleep},
+			{"__ZN24AppleThunderboltNHIType311enablePowerEb", wrapNhiEnablePower, g.org.nhiEnablePower},
+		};
+		routeEach(patcher, index, address, size, reqs, arrsize(reqs));
+	}
+	if (g.rtpc.on) {
+		g.rtpc.nhiHook = g.org.nhiT3Sleep && g.org.nhiEnablePower;
+		if (!solve(patcher, index, "__ZN27AppleThunderboltNHIIntelPCI22startPowerSavingsTimerEv", g.fn.nhiStartPowerSavingsTimer) ||
+		    !solve(patcher, index, "__ZN27AppleThunderboltNHIIntelPCI16exitPowerSavingsEb", g.fn.nhiExitPowerSavings) ||
+		    !rtpcTimerKnown(reinterpret_cast<const uint8_t *>(g.fn.nhiStartPowerSavingsTimer)) ||
+		    !rtpcWayBackKnown(reinterpret_cast<const uint8_t *>(g.fn.nhiExitPowerSavings))) {
+			g.fn.nhiStartPowerSavingsTimer = nullptr;
+			g.fn.nhiExitPowerSavings = nullptr;
+		}
+		TBXLOG("rtpc: Thunderbolt side %s", g.rtpc.nhiHook && g.fn.nhiStartPowerSavingsTimer ? "ready" : "NOT available (unknown driver)");
 	}
 	TBXLOG("AppleThunderboltNHI loaded (index %lu): GO2SX %s, sleep diagnostics %s", index,
 	       g.deferGo2Sx ? "held until the ICM is unloaded" : "unchanged", g.diag ? "on" : "off");
+}
+
+static void onUsbLoaded(void *, KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+	if (index == kextsUsb[0].loadIndex) {
+		solve(patcher, index, "__ZN16AppleUSBHostPort10forcePowerENS_11tPowerStateEj", g.fn.usbPortForcePower);
+	} else if (index == kextsUsb[1].loadIndex) {
+		KernelPatcher::RouteRequest rtpc {"__ZN14AppleUSBXHCIAR18callAcpiRtpcMethodEj", wrapXhcRtpc, g.org.xhcRtpc};
+		g.rtpc.xhcHook = routeEach(patcher, index, address, size, &rtpc, 1) == 1;
+		TBXLOG("rtpc: USB-C side %s", g.rtpc.xhcHook && g.fn.usbPortForcePower ? "ready" : "NOT available (unknown driver)");
+	}
+}
+
+static void onAcpiLoaded(void *, KernelPatcher &patcher, size_t index, mach_vm_address_t, size_t) {
+	if (index != kextAcpi[0].loadIndex)
+		return;
+	const bool ok = solve(patcher, index, "_AcpiEvaluateObject", g.fn.acpiEvaluate) && solve(patcher, index, "_AcpiGetHandle", g.fn.acpiGetHandle);
+	TBXLOG("rtpc: firmware methods %s", ok ? "ready" : "NOT available (unknown ACPI driver)");
 }
 
 static void onIOTBFLoaded(void *, KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
@@ -803,6 +938,9 @@ static void onIOTBFLoaded(void *, KernelPatcher &patcher, size_t index, mach_vm_
 				{"__ZN27IOThunderboltReceiveCommand12bindToMapperE11OSSharedPtrI8IOMapperE", wrapRxBindToMapper, g.org.rxBindToMapper},
 			};
 			routeEach(patcher, index, address, size, more, g.fn.rxGetDMACommand ? arrsize(more) : arrsize(more) - 1);
+			sysctl_register_oid(&sysctl__debug_tbxtrial);
+			sysctl_register_oid(&sysctl__debug_tbxsnap);
+			sysctl_register_oid(&sysctl__debug_tbxsnapdata);
 		}
 		TBXLOG("Thunderbolt networking (-tbxbridge, experimental): %s", ok ? "on" : "not available, off");
 	}
@@ -831,6 +969,15 @@ static void onIOTBFLoaded(void *, KernelPatcher &patcher, size_t index, mach_vm_
 		}
 	}
 
+	if (g.rtpc.on) {
+		if (!rtpcListen()) {
+			g.rtpc.stopped = "the system does not tell us when it goes to sleep";
+			TBXLOG("rtpc: no automatic cuts: %s", g.rtpc.stopped);
+		}
+		sysctl_register_oid(&sysctl__debug_tbxrtpc);
+		sysctl_register_oid(&sysctl__debug_tbxautocut);
+		TBXLOG("rtpc: power cut by itself after a computer: %s", g.rtpc.automatic ? "on" : "off");
+	}
 	g.hooksReady = true;
 	TBXLOG("hooks installed (Darwin %d, lateSleep%s)", static_cast<int>(getKernelVersion()), plainLateSleep ? "()" : "(bool)");
 	if (g.mode != 0)
@@ -859,6 +1006,8 @@ void tbx::readConfiguration() {
 	g.deferGo2Sx = !checkKernelArgument("-tbxnodefer");
 	g.fixDomainUuid = !checkKernelArgument("-tbxnouuid");
 	g.bridge = checkKernelArgument("-tbxbridge");
+	g.rtpc.on = checkKernelArgument("-tbxrtpc");
+	g.rtpc.automatic = g.rtpc.on && !checkKernelArgument("-tbxnoautocut");
 	g.bridgeRetrain = !checkKernelArgument("-tbxnoretrain");
 	g.bridgeTxE2E = checkKernelArgument("-tbxtxe2e");
 	if (PE_parse_boot_argn("tbxfast", &v, sizeof(v)))
@@ -873,6 +1022,10 @@ static void pluginStart() {
 	readConfiguration();
 	TBXLOG("TBICMBridge starting");
 	lilu.onKextLoadForce(kexts, arrsize(kexts), onIOTBFLoaded, nullptr);
+	if (g.rtpc.on) {
+		lilu.onKextLoadForce(kextsUsb, arrsize(kextsUsb), onUsbLoaded, nullptr);
+		lilu.onKextLoadForce(kextAcpi, arrsize(kextAcpi), onAcpiLoaded, nullptr);
+	}
 }
 
 static const char *bootargOff[] {

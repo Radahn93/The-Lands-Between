@@ -86,6 +86,8 @@ static constexpr uint32_t kApproveDelayMs = 50;    // lets Apple start its ring 
 static constexpr uint32_t kApproveRetryMs = 500;
 static constexpr uint8_t  kApproveTries = 3;
 static constexpr uint32_t kDropRetryMs = 500;
+static constexpr uint32_t kLateDropMs       = 5000;   // trial: how long Apple may keep its paths after a pull
+static constexpr uint32_t kCleanWaitMs      = 3500;   // trial: wait for Apple to stop TX/RX rings before cleaning regs
 static constexpr uint8_t  kDropTries = 3;          // Linux does not even look at the result: give up quietly
 static constexpr uint64_t kReportWindowNs = 10000000000ULL; // peers from before us are reported at once (disks: 0.8 s)
 static constexpr uint32_t kReportAgainMs = 5000;            // no news after the lanes came back: ask
@@ -108,6 +110,11 @@ struct Peer {
 	bool     approved;
 	bool     drop;                                 // the firmware may still have a path nobody wants
 	uint8_t  dropTries;                            // failed attempts to take it down
+	uint64_t dropAt;                               // ns; TrialLateDrop: Apple is given until then to let go of a path
+	bool     sweep;                                // taken down: look whether the way in is really gone
+	bool     clean;                                // TrialClean: restore host-router regs once Apple lets go of paths
+	uint64_t cleanAt;                              // ns; fallback deadline if Apple keeps a path
+	uint16_t wayPort, wayHop, wayRing;             // of the last approved path: ingress port/HopID and NHI TX ring
 	uint8_t  tries;
 	enum : uint8_t { NotNeeded, Wanted, Done } retrain;     // once per boot and per wake
 	bool     held;                                 // reported, but not used before the lanes were off and on
@@ -163,6 +170,7 @@ static bool peerLeaves(Peer &p) {
 	bool hot = p.approved;
 	p.up = p.held = false;
 	p.drop |= hot;
+	p.dropAt = hot && (g.trial & TrialLateDrop) ? nowNs() + kLateDropMs * 1000000ULL : 0;
 	setApproved(p, false);
 	if (p.retrain == Peer::Wanted)                 // meant for this connection, not for what is plugged in next
 		p.retrain = Peer::NotNeeded;
@@ -290,6 +298,8 @@ static void peerConnected(const uint8_t *wire) {
 		p.retrain = Peer::Wanted;
 	p.held = p.retrain == Peer::Wanted || (again && p.held);    // reported twice: a reset under way goes on
 	p.up = !p.held;
+	p.clean = false;
+	p.cleanAt = 0;
 	p.askAt = 0;
 	p.route = route;
 	p.linkInfo = li;
@@ -315,6 +325,10 @@ static void peerGone(uint32_t link, uint32_t deviceDepth, const uint8_t *uuid = 
 	IOSimpleLockLock(g.lock);
 	for (uint32_t c = 0; c < kConnectors; c++) {
 		Peer &p = gPeer[c];
+		if (deviceDepth && (at < 0 || (int)c == at)) {
+			p.clean = false;
+			p.cleanAt = 0;
+		}
 		if (!(p.up || p.held) || (deviceDepth && deviceDepth < depthOf(p.route)))
 			continue;
 		if ((uuid && memcmp(p.remote, uuid, sizeof(p.remote)) != 0) || (at >= 0 && (int)c != at))
@@ -324,6 +338,8 @@ static void peerGone(uint32_t link, uint32_t deviceDepth, const uint8_t *uuid = 
 	IOSimpleLockUnlock(g.lock);
 	if (work)
 		arm(1);
+	if (work && (g.trial & TrialLateDrop))
+		arm(kLateDropMs + 10, gBridgeTimer);
 }
 
 void bridgeNoteEvent(const uint8_t *wire, uint32_t len) {
@@ -545,37 +561,50 @@ void bridgePathActivated(Path *path) {
 // no packet is pending, which never ends in time while the firmware's path still carries traffic.
 void bridgePathDeactivating(Path *path) {
 	int hit = -1;
-	bool hot = false;
+	bool hot = false, isTx = false, readyToClean = false;
 	IOSimpleLockLock(g.lock);
 	for (uint32_t c = 0; path && c < kConnectors; c++) {
 		Peer &p = gPeer[c];
 		if (p.tx.path != path && p.rx.path != path)
 			continue;
+		isTx = p.tx.path == path;
 		(p.tx.path == path ? p.tx : p.rx) = Lane {};
 		hot = p.approved || p.drop;
 		setApproved(p, false);
 		p.drop = false;
+		if (p.clean && !p.tx.path && !p.rx.path) {
+			p.cleanAt = 0;
+			readyToClean = true;
+		}
 		p.gen++;                                   // an approval in flight is undone by bridgeThread()
 		hit = (int)c;
 		break;
 	}
 	IOSimpleLockUnlock(g.lock);
-	if (hit < 0 || !hot)
+	if (hit >= 0)
+		logLine("trial: Apple lets go of the %s path on connector %d%s", isTx ? "TX" : "RX", hit, hot ? ", still approved" : "");
+	if (hit < 0 || !hot) {
+		if (readyToClean)
+			arm(kApproveDelayMs);
 		return;
+	}
 	const uint32_t epoch = g.powerEpoch;
 	IOReturn r = icmDisconnectXDomain((uint32_t)hit);
 	g.stats.xdDisconnects++;
 	IOSimpleLockLock(g.lock);
 	const bool again = g.powerEpoch == epoch && dropFailed(gPeer[hit], r);
+	const bool look = gPeer[hit].sweep = r == kIOReturnSuccess;
 	IOSimpleLockUnlock(g.lock);
 	TBXLOG("bridge: path on connector %d taken down -> 0x%x%s", hit, r, again ? ", trying again" : "");
 	if (again)
 		arm(kDropRetryMs);
+	else if (look)
+		arm(kApproveDelayMs);                  // not here: Apple may hold the gate that a config command needs
 }
 
 // Item 8. Without the ICM in charge the network is Apple's alone.
 bool bridgeTxFlowControl(bool wanted) {
-	if (!wanted || g.bridgeTxE2E || !g.translate)
+	if (!wanted || g.bridgeTxE2E || (g.trial & TrialTxE2E) || !g.translate)
 		return wanted;
 	logLine("bridge: end-to-end flow control left off for the transmit ring");
 	return false;
@@ -635,10 +664,39 @@ void bridgeReset() {
 		peerLeaves(p);
 		p.drop = false;                            // went with the firmware
 		p.dropTries = 0;
+		p.sweep = false;
+		p.clean = false;
+		p.cleanAt = 0;
 		p.askAt = 0;
 		p.retrain = Peer::NotNeeded;               // decided again after the wake
 	}
+	g.trial = 0; // no trial carries over into the next wake
 	IOSimpleLockUnlock(g.lock);
+}
+
+// Changing the test while the previous disconnect is queued would change the treatment mid-round.
+bool bridgeSetTrialIfIdle(uint32_t bits) {
+	if (!g.lock)
+		return false;
+	IOSimpleLockLock(g.lock);
+	bool busy = g.goingDown || g.shutdown;
+	for (const auto &p : gPeer)
+		busy |= p.up || p.held || p.approved || p.drop || p.busy || p.sweep || p.clean;
+	if (!busy)
+		g.trial = bits;
+	IOSimpleLockUnlock(g.lock);
+	return !busy;
+}
+
+bool bridgeIsIdle() {
+	if (!g.lock)
+		return false;
+	IOSimpleLockLock(g.lock);
+	bool busy = g.goingDown || g.shutdown;
+	for (const auto &p : gPeer)
+		busy |= p.up || p.held || p.approved || p.drop || p.busy || p.sweep || p.clean || p.tx.path || p.rx.path;
+	IOSimpleLockUnlock(g.lock);
+	return !busy;
 }
 
 uint32_t bridgeSummary(bool *approved) {
@@ -656,7 +714,9 @@ uint32_t bridgeSummary(bool *approved) {
 static void bridgeThread(thread_call_param_t, thread_call_param_t) {
 	for (uint32_t c = 0; c < kConnectors && !g.shutdown; c++) {
 		for (bool more = true; more && !g.shutdown;) {
-			enum { None, Disconnect, Approve, Retrain, AskAgain } act = None;
+			enum { None, Disconnect, Sweep, Clean, Approve, Retrain, AskAgain } act = None;
+			uint32_t wayPort = 0, wayHop = 0, wayRing = 0;
+			bool reload = false;
 			IcmFrApproveXDomain rq {};
 			uint32_t gen = 0;
 			const uint32_t epoch = g.powerEpoch;
@@ -664,10 +724,33 @@ static void bridgeThread(thread_call_param_t, thread_call_param_t) {
 			Peer &p = gPeer[c];
 			if (p.busy) {
 				// another run of this thread is waiting for the firmware and looks again afterwards
+			} else if (p.drop && p.dropAt && nowNs() < p.dropAt && (p.tx.path || p.rx.path)) {
+				// TrialLateDrop: bridgePathDeactivating() does it, or the timer if Apple keeps its paths
 			} else if (p.drop) {
+				if (p.dropAt && (g.trial & TrialLateDrop))
+					logLine("trial: delayed disconnect without Apple callback");
 				p.drop = false;
 				p.busy = true;                     // two steps: an approval in between would be undone by the second
 				act = Disconnect;
+			} else if (p.sweep) {
+				p.sweep = false;
+				p.busy = true;                     // before anything new is approved, it may use the same entry
+				act = Sweep;
+				wayPort = p.wayPort;
+				wayHop = p.wayHop;
+			} else if (p.clean && p.cleanAt && nowNs() < p.cleanAt && (p.tx.path || p.rx.path)) {
+				// TrialClean: let Apple stop its TX/RX rings before restoring registers
+			} else if (p.clean) {
+				p.clean = false;
+				p.cleanAt = 0;
+				if (!p.up && !p.held && !p.approved) {
+					p.busy = true;
+					act = Clean;
+					wayPort = p.wayPort;
+					wayHop = p.wayHop;
+					wayRing = p.wayRing;
+					reload = (g.trial & TrialCleanReload) != 0;
+				}
 			} else if (p.held && p.retrain == Peer::Wanted) {
 				p.retrain = Peer::Done;
 				act = Retrain;
@@ -698,12 +781,42 @@ static void bridgeThread(thread_call_param_t, thread_call_param_t) {
 				IOSimpleLockLock(g.lock);
 				p.busy = false;
 				const bool again = g.powerEpoch == epoch && dropFailed(p, r);
+				p.sweep = r == kIOReturnSuccess && g.powerEpoch == epoch;
 				IOSimpleLockUnlock(g.lock);
 				TBXLOG("bridge: stale path on connector %u taken down -> 0x%x%s", c, r, again ? ", trying again" : "");
 				if (again) {
 					arm(kDropRetryMs);
 					break;                         // nothing new is approved on this connector until then
 				}
+				continue;
+			}
+			if (act == Sweep) {
+				uint32_t was = 0;
+				IOReturn r = wayHop ? icmSweepHop(wayPort, wayHop, &was) : kIOReturnNotFound;
+				bool waitClean = false;
+				IOSimpleLockLock(g.lock);
+				p.busy = false;
+				if ((g.trial & (TrialClean | TrialCleanReload)) && !p.up && !p.held && !p.approved &&
+				    g.powerEpoch == epoch && !g.goingDown && !g.shutdown) {
+					p.clean = true;
+					p.cleanAt = (p.tx.path || p.rx.path) ? nowNs() + kCleanWaitMs * 1000000ULL : 0;
+					waitClean = p.cleanAt != 0;
+				}
+				IOSimpleLockUnlock(g.lock);
+				if (r == kIOReturnNotFound)
+					logLine("bridge: port %u HopID %u after that: 0x%08x, nothing left of the computer", wayPort, wayHop, was);
+				else
+					TBXLOG("bridge: port %u HopID %u still led to the NHI (0x%08x), switched off -> 0x%x", wayPort, wayHop, was, r);
+				if (waitClean)
+					arm(kCleanWaitMs + 10, gBridgeTimer);
+				continue;
+			}
+			if (act == Clean) {
+				IOReturn r = icmCleanAfterXDomain(c, wayPort, wayHop, wayRing, reload, epoch);
+				IOSimpleLockLock(g.lock);
+				p.busy = false;
+				IOSimpleLockUnlock(g.lock);
+				TBXLOG("bridge: clean on connector %u (reload %u) -> 0x%x", c, (unsigned)reload, r);
 				continue;
 			}
 			if (act == AskAgain) {
@@ -737,18 +850,53 @@ static void bridgeThread(thread_call_param_t, thread_call_param_t) {
 				continue;
 			}
 
+			if (g.trial & TrialSnap) {
+				// A long series of reads may outlive the peer, the selected path or this power epoch.
+				const IOReturn snapStatus = icmSnap(1);
+				IOSimpleLockLock(g.lock);
+				const bool stale = p.gen != gen || !p.up || g.powerEpoch != epoch;
+				const bool cancel = snapStatus != kIOReturnSuccess || stale || g.goingDown || g.shutdown;
+				if (cancel) {
+					p.busy = false;
+					if (!stale)
+						p.tries = kApproveTries;
+					more = stale && p.up && g.powerEpoch == epoch && !g.goingDown && !g.shutdown;
+				}
+				IOSimpleLockUnlock(g.lock);
+				if (cancel) {
+					TBXLOG("trial: cancelled pre-approval snapshot 0x%x stale %u", snapStatus, (unsigned)stale);
+					continue;
+				}
+			}
+			if (g.trial & TrialNoApprove) {
+				IOSimpleLockLock(g.lock);
+				p.busy = false;
+				p.tries = kApproveTries;           // nor later; a new path or peer starts over and ends here again
+				more = p.gen != gen;
+				if (more)
+					p.tries = 0;
+				IOSimpleLockUnlock(g.lock);
+				TBXLOG("trial: APPROVE_XDOMAIN not sent (tx path %u ring %u, rx path %u ring %u)", rq.transmit_path,
+				       rq.transmit_ring, rq.receive_path, rq.receive_ring);
+				continue;
+			}
 			IOReturn r = icmApproveXDomain(&rq);
 			IOSimpleLockLock(g.lock);
 			p.busy = false;
 			const bool current = p.gen == gen;
 			if (r == kIOReturnSuccess) {
 				setApproved(p, current);
+				p.wayPort = rq.link_info & ICM_LINK_INFO_LINK_MASK;
+				p.wayHop = rq.receive_path;
+				p.wayRing = rq.transmit_ring;
 				p.drop |= !current;                // Apple changed its mind while the firmware was at it
 			}
 			const bool retry = r != kIOReturnSuccess && current && p.tries < kApproveTries;
 			more = !current;                       // something new to look at
 			IOSimpleLockUnlock(g.lock);
 			(r == kIOReturnSuccess ? g.stats.xdApproved : g.stats.xdApproveFailures)++;
+			if (r == kIOReturnSuccess)
+				rtpcPathApproved();
 			TBXLOG("bridge: APPROVE_XDOMAIN link_info 0x%04x tx path %u ring %u, rx path %u ring %u -> 0x%x%s", rq.link_info,
 			       rq.transmit_path, rq.transmit_ring, rq.receive_path, rq.receive_ring, r,
 			       !current ? " (outdated)" : retry ? ", trying again" : "");

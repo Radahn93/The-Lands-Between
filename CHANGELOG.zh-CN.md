@@ -6,19 +6,35 @@
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 `0.1.0` 是第一个正式版。之前的版本统一记为 `0.1.0-pre.N` 预览版：它们是在测试机上开发时的内部测试构建，
-没有作为下载发布过。0.2.2 和 0.2.3 也是内部构建，改动并入 0.2.4；0.3.1 同样，并入 0.3.2。每一步的思路和依据见 [docs/DEVELOPMENT.zh-CN.md](docs/DEVELOPMENT.zh-CN.md)。
+没有作为下载发布过。0.2.2 和 0.2.3 也是内部构建，改动并入 0.2.4；0.3.1 同样，并入 0.3.2；0.3.3 到 0.3.11 并入 0.4.0。每一步的思路和依据见 [docs/DEVELOPMENT.zh-CN.md](docs/DEVELOPMENT.zh-CN.md)。
 
-## 未发布
+## 0.4.0 — 2026-12-31
 
-kext 本身没有改动。
-
-### 新增
-- [docs/METHOD.zh-CN.md](docs/METHOD.zh-CN.md)：本项目的研究方法，写成一份指南，供大家在别的硬件上做出自己的 kext。
-- [`examples/MyWatch`](examples/MyWatch/MyWatch.cpp)：一个只观察、不改动的小 kext，作为起点。能编译，还没有在真机上启动过。
+修复接过 Linux 电脑后雷电芯片留下的故障；雷雳网桥转为正式功能。包含内部构建 0.3.3 到 0.3.11，0.4.0 的机器码和 0.3.11 完全相同。
 
 ### 修复
+- **接过 Linux 电脑之后，下一个雷电设备只走第二条通道，还可能反复掉线。** 有网桥功能的版本（0.3.0 到 0.3.2）都有这个问题，以前要让接口空着重启
+  Mac 才能恢复。现在加上新的启动参数 `-tbxrtpc`，对方电脑拔掉后，插件会给空闲的芯片断电 3 s 再全部恢复，不用睡眠，也不用重启。
+  它是针对 NUC8i5BEK 做的，只在 macOS 26.7.5 上测过；固件或苹果的驱动和已知的不一样时，什么都不动。接口上插着任何东西（雷电设备、USB、显示器）
+  时绝不断电。见 [README](README.zh-CN.md#接过电脑后重置芯片)。
 - `tools/kcextract.py` 处理 macOS 26 的 IOThunderboltFamily 时会报错退出，因为它的文件头里放不下另外两个段。现在文件头移到代码前面，
   地址不变；macOS 15.8.3 的输出和以前相同。
+
+### 已知限制
+- **对方**电脑连着线重启后，网络不会恢复。重启前先拔线，等它回到桌面再插上。已经发生时怎么恢复，见 [README](README.zh-CN.md#雷雳网桥)。
+- 没有测过接口上接着显示器时的芯片重置，以及重置之后睡眠几小时。
+
+### 改动
+- 雷雳网桥不再标为实验功能。仍然要加 `-tbxbridge` 才启用，只接硬盘的人不受影响。
+
+### 新增
+- 启动参数 `-tbxrtpc`（芯片重置）和 `-tbxnoautocut`（只在手动要求时做），以及 [`tools/rtpc.py`](tools/rtpc.py)：查看状态、开关、手动执行，
+  还能检查这块主板的供电开关能不能用。
+- IORegistry：`Auto Cut`、`Auto Cut Why`、`Auto Cuts`、`Chip Needs Cut`；加了 `-tbxbridge` 时还有 `Lanes`，记录接口两条通道的变化。
+- 供实验用，默认关闭：`debug.tbxtrial` 改变连接另一台电脑时的个别步骤，`debug.tbxsnap` 保存路由器的寄存器以便对比。
+- `tests/` 新增 146 项检查，共 337 项。
+- [docs/METHOD.zh-CN.md](docs/METHOD.zh-CN.md)：本项目的研究方法，写成一份指南，供大家在别的硬件上做出自己的 kext。
+- [`examples/MyWatch`](examples/MyWatch/MyWatch.cpp)：一个只观察、不改动的小 kext，作为起点。能编译，还没有在真机上启动过。
 
 ## 0.3.2 — 2026-12-30
 
@@ -71,7 +87,7 @@ kext 本身没有改动。
 
 ### 测试
 - 在 macOS 26.7.5 真机上，用一台 Windows 10 电脑和三星 X5 测过，都加了 `-tbxbridge`。没有在 macOS 15 真机上运行过。
-  详情和实测数据见 [README](README.zh-CN.md#雷雳网桥实验)。
+  详情和实测数据见 [README](README.zh-CN.md#雷雳网桥)。
 
 ## 0.2.4 — 2026-12-23
 

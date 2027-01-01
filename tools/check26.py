@@ -12,10 +12,12 @@ kext = sys.argv[1] if len(sys.argv) > 1 else HERE + '/../build/TBICMBridge.kext/
 kc = sys.argv[2] if len(sys.argv) > 2 else '/System/Library/KernelCollections/BootKernelExtensions.kc'
 lilu = sys.argv[3] if len(sys.argv) > 3 else '/Volumes/EFI/EFI/OC/Kexts/Lilu.kext/Contents/MacOS/Lilu'
 src = open(HERE + '/../TBICMBridge/kern_tbx.cpp').read()
-want = sorted(set(re.findall(r'"(_+(?:ZN|IOThunder)\w+)"', src)))
+want = sorted(set(re.findall(r'"(_+(?:ZN|IOThunder|Acpi)\w+)"', src)))
 d = open(kc, 'rb').read(); E = entries(d)
 tab = {k: {n for n, t, s, de, v in entry_symbols(d, E[k][1]) if v and (t & 0x0e) == 0x0e} for k in
-       ('com.apple.iokit.IOThunderboltFamily', 'com.apple.driver.AppleThunderboltNHI')}
+       ('com.apple.iokit.IOThunderboltFamily', 'com.apple.driver.AppleThunderboltNHI',
+        'com.apple.iokit.IOUSBHostFamily', 'com.apple.driver.usb.AppleUSBXHCIPCI',
+        'com.apple.driver.AppleACPIPlatform')}   # the last three only with -tbxrtpc
 have = set().union(*tab.values()); LS = {'__ZN23IOThunderboltController9lateSleepEv', '__ZN23IOThunderboltController9lateSleepEb'}
 # only in macOS 26, where commands keep their mapper; without them those hooks are left out
 NEW = {'__ZN28IOThunderboltTransmitCommand12bindToMapperE11OSSharedPtrI8IOMapperE',

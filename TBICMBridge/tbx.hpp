@@ -40,6 +40,8 @@
 #define TBXLOG(fmt, ...)  do { tbx::logLine(fmt, ##__VA_ARGS__); SYSLOG(TBX_MODULE, fmt, ##__VA_ARGS__); } while (0)
 #define TBXDBG(fmt, ...)  do { if (tbx::g.verbose) TBXLOG(fmt, ##__VA_ARGS__); } while (0)
 
+class IOPCIDevice;
+
 namespace tbx {
 
 void initLog();
@@ -57,9 +59,19 @@ struct Eeprom;
 struct Path;                  // IOThunderboltPath
 struct Port;                  // IOThunderboltPort
 
+// ACPICA's public types as AppleACPIPlatform uses them (its acpi_object has 0x18 bytes).
+struct AcpiObject { enum : uint32_t { Integer = 1 }; uint32_t type, pad; uint64_t value, more; };
+struct AcpiList { uint32_t count, pad; AcpiObject *at; };
+struct AcpiBuffer { uint64_t length; void *at; };
+static_assert(sizeof(AcpiObject) == 0x18 && sizeof(AcpiList) == 0x10 && sizeof(AcpiBuffer) == 0x10, "ACPICA layout");
+
 // Function pointer table resolved from IOThunderboltFamily (all names verified in the 9.3.3 of macOS
 // 15.8.3 24H241 and in the 9.3.3 of macOS 26.7.5 25G450: same version number, different binaries).
 struct AppleFns {
+	// -tbxrtpc only
+	IOReturn (*usbPortForcePower)(void *port, uint32_t state, uint32_t ms);   // AppleUSBHostPort::forcePower
+	void (*nhiStartPowerSavingsTimer)(void *nhi);
+	IOReturn (*nhiExitPowerSavings)(void *nhi, bool force);
 	// IOThunderboltTransmitCommand
 	IOMemoryDescriptor *(*txGetMD)(TxCommand *);
 	uint64_t (*txGetLength)(TxCommand *);
@@ -120,6 +132,9 @@ struct AppleFns {
 	uint32_t (*portGetNumber)(Port *);
 	uint16_t (*portGetMaxInHop)(Port *);
 	void (*portSetMaxInHop)(Port *, uint16_t);
+	// ACPICA in AppleACPIPlatform (only with -tbxrtpc): handle nullptr and a path from the root, status 0 = fine
+	int (*acpiEvaluate)(void *handle, const char *path, AcpiList *args, AcpiBuffer *result);   // AcpiEvaluateObject
+	int (*acpiGetHandle)(void *handle, const char *path, void **out);                          // AcpiGetHandle
 };
 
 // Original function pointers of routed functions.
@@ -140,6 +155,7 @@ struct Originals {
 	mach_vm_address_t nhiSignalGo2Sx {0};
 	mach_vm_address_t nhiWaitOk2Go2Sx {0};
 	mach_vm_address_t nhiEnablePower {0};
+	mach_vm_address_t xhcRtpc {0};
 	mach_vm_address_t nhiSetL1Enable {0};
 	mach_vm_address_t nhiBaseSleep {0};
 	mach_vm_address_t halEarlySleep {0};
@@ -296,6 +312,55 @@ struct IcmEvent {
 // What Apple does for every frame of the network and what this plugin leaves out: item 9 in tbx_bridge.cpp.
 enum FastBits : uint32_t { FastBind = 1, FastQueues = 2, FastRxBind = 4, FastMapper = 8, FastAll = 15 };
 
+// For experiments (sysctl debug.tbxtrial): after a Linux computer whose path was approved an X5 comes up on the second
+// lane only; without a path it does not (one run each way on 2026-12-29). What about the path does it? Every bit
+// changes one thing, 0 is the normal way.
+enum TrialBits : uint32_t {
+	TrialNoApprove    = 1,                 // APPROVE_XDOMAIN is not sent; the other computer still does its part
+	TrialNoDisconnect = 2,                 // DISCONNECT_PA / PB is never sent
+	TrialShortGap     = 4,                 // its two steps follow each other as closely as in Linux (10-50 us, not 1 ms+)
+	TrialLateDrop     = 8,                 // after a pull it is sent when Apple lets go of a path, not at once
+	TrialTxE2E        = 16,                // flow control on the transmit ring as Apple wants it
+	TrialSnap         = 32,                // take a snapshot right before the path is approved
+	TrialClean        = 64,                // empty port after disconnect: restore NHI +0x5, switch +0x2b and hops
+	TrialCleanReload  = 128,               // after TrialClean: cycle both lanes off/on and reload ICM handshake
+	TrialAll          = 255,
+};
+#define TBX_HAS_CLEAN 1
+
+#define TBX_HAS_RTPC 1
+
+// 0.4.0, only with -tbxrtpc: the chip's power is cut by itself after a computer (-tbxnoautocut or debug.tbxautocut=0
+// switches that off), or on request (debug.tbxrtpc). See tbx_rtpc.cpp, and tbx_power.cpp for the power itself.
+enum RtpcWhat : uint32_t { RtpcUsb = 1, RtpcTbt = 2, RtpcAll = 3, RtpcCut = 4, RtpcLook = 8 };
+enum RtpcPhase : uint32_t { RtpcIdle = 0, RtpcChecking, RtpcUsbDown, RtpcTbtDown, RtpcBothDown, RtpcPowerOff, RtpcComingBack };
+enum RtpcResult : int { RtpcNever = 0, RtpcRunning = 1, RtpcOk = 2, RtpcTrouble = 3, RtpcRefused = 4, RtpcLost = 5 };
+enum RtpcTbtSeen : uint32_t { TbtNone = 0, TbtThere, TbtGone, TbtOther };   // Other: USB or DP is on the connector since
+struct Rtpc {
+	bool     on {false};                   // boot-arg -tbxrtpc: the hooks are there
+	bool     nhiHook {false}, xhcHook {false};
+	volatile uint32_t tbt {TbtNone};       // what the connector carried last, see rtpcTbtEvent()
+	uint32_t what {0};
+	volatile uint32_t phase {RtpcIdle};
+	volatile int      result {RtpcNever};
+	volatile bool     entering {false};    // the timer runs: an NHIType3::sleep() with its byte set is ours, the ICM goes first
+	volatile bool     moving {false};      // right now, in that sleep: powerEpoch moves because of us
+	volatile bool     hold {false};        // the NHI sleeps: no handshake, no MMIO
+	volatile uint32_t epoch {0};           // powerEpoch as we left it
+	volatile uint32_t nhiOff {0}, nhiOn {0}, xhcOff {0}, xhcOn {0};
+	// the automatic cut
+	volatile bool     automatic {false};   // as soon as the hooks are there, unless -tbxnoautocut or the sysctl says no
+	volatile bool     dirty {false};       // a computer's path was approved since the chip last started
+	volatile bool     own {false};         // the round that runs was started by itself
+	volatile bool     leaving {false};     // the system is about to sleep, restart or switch off
+	volatile uint32_t events {0};          // Thunderbolt partners that came or went, ever
+	volatile uint64_t goneAt {0};          // ms, when the last Thunderbolt partner left
+	volatile uint32_t cuts {0};            // automatic cuts that worked
+	uint32_t          misses {0};          // automatic rounds in a row that did not get as far as the cut
+	const char *volatile stopped {nullptr};// one failed: none until the next start of the Mac, and why
+	const char *volatile waits {nullptr};  // why it has not started yet
+};
+
 struct State {
 	// configuration (boot-args)
 	uint32_t mode        {1};          // tbxmode: 0 = monitor only, 1 = translate
@@ -313,6 +378,7 @@ struct State {
 	bool     bridgeRetrain {true};     // -tbxnoretrain: leave a connection the firmware made alone as it is
 	bool     bridgeTxE2E {false};      // -tbxtxe2e: flow control on the transmit ring as Apple wants it (slow)
 	uint32_t bridgeFast {FastAll};     // tbxfast=<bits>: work per frame that is left out
+	volatile uint32_t trial {0};       // TrialBits, set at run time only
 
 	// resolved Apple API / originals
 	AppleFns   fn {};
@@ -325,6 +391,7 @@ struct State {
 	ConnManager *cm {nullptr};
 
 	// NHI
+	::IOPCIDevice *nhiPci {nullptr};
 	IOMemoryMap *nhiMap {nullptr};
 	volatile uint8_t *nhi {nullptr};
 	uint16_t     nhiDevice {0};
@@ -395,6 +462,9 @@ struct State {
 	thread_call_t rescanCall {nullptr};
 	thread_call_t publishCall {nullptr};
 	thread_call_t kickCall {nullptr};
+	thread_call_t laneCall {nullptr};      // the record of the two lanes
+
+	Rtpc         rtpc {};
 
 	// diagnostics
 	Stats        stats {};
@@ -442,7 +512,47 @@ bool rootRetryAllowed(uint32_t done, uint64_t startAbs);   // createRootSwitch r
 IOReturn icmApproveXDomain(const IcmFrApproveXDomain *rq);  // thread context, never with the controller gate held
 IOReturn icmDisconnectXDomain(uint32_t connector);          // mailbox only: allowed with the gate held
 IOReturn icmRetrainConnector(uint32_t connector, uint32_t epoch);   // thread context; success = both lanes went off and on
+IOReturn icmSweepHop(uint32_t port, uint32_t hop, uint32_t *was);   // NotFound = nothing of ours left there
+IOReturn icmCleanAfterXDomain(uint32_t connector, uint32_t rxPort, uint32_t rxHop, uint32_t txRing, bool reload,
+                              uint32_t epoch);
+IOReturn icmSetTrial(uint32_t bits);                        // TrialBits; refused while a computer is there
+IOReturn icmSnap(uint32_t tag);                             // thread context: reads the host router's registers
+bool beginSnapRead();
+void endSnapRead();
+const uint32_t *snapSlot(uint32_t i, uint32_t *words);      // i-th snapshot kept, oldest first, or nullptr
+const char *laneLine(uint32_t i);                            // the record of the two lanes: line i or nullptr
 IOReturn icmAnnounceAgain();                                // thread context; the ICM reports what is connected
+
+IOReturn icmReadLanes(uint32_t cs1[2]);                      // both lanes of the connector, straight from the hardware
+bool lanesEmpty(const uint32_t cs1[2]);
+IOReturn icmReadLc(uint32_t *v);                             // switch +0x1a0: 01003300 after a reset of the chip
+IOReturn icmReadPlug(uint32_t v[2]);                        // is there a plug at all, of any protocol
+bool plugAbsent(const uint32_t v[2]);
+
+// tbx_rtpc.cpp
+bool rtpcTimerKnown(const uint8_t *code);
+bool rtpcWayBackKnown(const uint8_t *code);
+bool rtpcListen();                                          // to what the system says about sleep and shutdown
+void rtpcTbtEvent(bool there);                               // the firmware reported a Thunderbolt partner or its end
+void rtpcPortTick();                                        // now and then: did USB or DP use the connector since?
+void rtpcNhiSleeping(void *nhi);                                   // NHIType3::sleep() begins
+void rtpcNhiPower(bool on);                                 // NHIType3::enablePower(): RTPC
+void rtpcNhiAwake();                                        // a wake scan begins: its registers answer again
+void rtpcXhcPower(uint32_t on);                             // AppleUSBXHCIAR::callAcpiRtpcMethod()
+IOReturn rtpcTrial(uint32_t what);                          // RtpcWhat; starts a round and returns
+void rtpcPathApproved();                                    // the firmware set up a computer's path: the chip needs a cut later
+void rtpcChipSeen(uint32_t lc);                             // the link controller's register was read anyway
+void rtpcSetAutomatic(bool on);
+const char *rtpcAutoState();                                // for ioreg
+
+// tbx_power.cpp
+const char *powerSwitchUnknown(IOPCIDevice *root);          // nullptr: the firmware's switch can be used
+int powerLink(IOPCIDevice *root);                           // 1 up, 0 down, -1 unknown
+int powerForce(bool on);                                    // 0 or why not (ACPICA status)
+uint32_t powerBuses(IOPCIDevice *root);
+bool powerChipAnswers(IOPCIDevice *root, IOPCIDevice *chip, uint32_t id, uint32_t buses);
+void powerLogPort(IOPCIDevice *root, IOPCIDevice *chip, const char *when);
+void powerLook(IOPCIDevice *root, IOPCIDevice *chip);
 
 // tbx_bridge.cpp
 bool initBridge();
@@ -462,6 +572,8 @@ void bridgeMapperSeen(const void *queue, bool receive, const void *mapper);
 bool bridgeQueueLayoutKnown(const uint8_t *code);           // of dequeueCommand(), before it is hooked
 bool bridgeQueueEmpty(const void *queue);
 void bridgeReset();                                         // the ICM was unloaded
+bool bridgeSetTrialIfIdle(uint32_t bits);
+bool bridgeIsIdle();                                        // true when no peer, path or deferred bridge work exists
 uint32_t bridgeSummary(bool *approved);                     // peers present, any path approved
 
 } // namespace tbx

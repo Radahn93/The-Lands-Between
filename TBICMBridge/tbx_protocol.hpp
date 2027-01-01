@@ -61,6 +61,13 @@ static constexpr uint32_t kLaneCs1         = 0x37;
 static constexpr uint32_t kLaneCs1Disable  = 1U << 14;
 static inline uint32_t laneState(uint32_t cs1) { return (cs1 >> 26) & 0xf; }
 static constexpr uint32_t kLaneUp          = 2;
+static constexpr uint32_t kLaneEmpty       = 7;
+
+// First dword of a hop entry (Linux struct tb_regs_hop), at 2 * HopID in the hop space of the port where the
+// packets come in: next HopID [10:0], port they leave by [16:11], enabled [31]. The ICM's own entry for an X5
+// on this NUC, port 6 HopID 8: 0x800e0808, i.e. to port 1, HopID 8.
+static constexpr uint32_t kHopEnabled      = 1U << 31;
+static inline uint32_t hopOutPort(uint32_t entry) { return (entry >> 11) & 0x3f; }
 
 // Address dword (CPU order). Matches Apple's packing in prepareForExecution:
 //   offset[12:0] | length[18:13] | port[24:19] | space[26:25] | seq[28:27]
@@ -260,7 +267,23 @@ enum : uint32_t {
 
 	REG_FW_STS_NVM_AUTH_DONE     = 1u << 31,
 	REG_FW_STS_CIO_RESET_REQ     = 1u << 30,
+	REG_FW_STS_ICM_EN_CPU        = 1u << 2,
+	REG_FW_STS_ICM_EN_INVERT     = 1u << 1,
 	REG_FW_STS_ICM_EN            = 1u << 0,
+
+	// NHI Ring 0 (control path) MMIO offsets for pre/post CIO-reset integrity checks (nhi_regs.h)
+	REG_TX_RING0_BASE_LO         = 0x00000,
+	REG_TX_RING0_BASE_HI         = 0x00004,
+	REG_TX_RING0_CONS_PROD       = 0x00008,
+	REG_TX_RING0_SIZE            = 0x0000c,
+	REG_RX_RING0_BASE_LO         = 0x08000,
+	REG_RX_RING0_BASE_HI         = 0x08004,
+	REG_RX_RING0_CONS_PROD       = 0x08008,
+	REG_RX_RING0_SIZE            = 0x0800c,
+	REG_TX_RING0_OPTIONS         = 0x19800,
+	REG_RX_RING0_OPTIONS         = 0x29800,
+	REG_RING_INTR_MASK           = 0x38200,
+	REG_RING_VALID               = 1u << 31,
 
 	kNhiBar0MinSize              = 0x40000,
 };

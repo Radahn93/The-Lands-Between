@@ -8,22 +8,45 @@ All notable changes to this project are documented here. Version numbers are tho
 
 `0.1.0` is the first public release. Everything before it is listed as `0.1.0-pre.N`: these were
 internal test builds made while the driver was being developed on the test machine and were never
-published as downloads. The same goes for 0.2.2 and 0.2.3, whose changes are part of 0.2.4, and for 0.3.1, which is part of
-0.3.2. The reasoning behind each step is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+published as downloads. The same goes for 0.2.2 and 0.2.3, whose changes are part of 0.2.4, for 0.3.1, which is part of
+0.3.2, and for 0.3.3 to 0.3.11, which are part of 0.4.0. The reasoning behind each step is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
-## Unreleased
+## 0.4.0 — 2026-12-31
 
-The kext itself has not changed.
-
-### Added
-- [docs/METHOD.md](docs/METHOD.md): a guide to the method behind this project, for making a kext of your own on other hardware.
-- [`examples/MyWatch`](examples/MyWatch/MyWatch.cpp): a small kext that only watches, as a starting point. It builds; it has not been
-  started on hardware.
+Cures the fault that a Linux computer leaves in the Thunderbolt chip, and makes Thunderbolt networking a regular feature. Includes the
+internal builds 0.3.3 to 0.3.11; 0.4.0 has the same machine code as 0.3.11.
 
 ### Fixed
+- **After a Linux computer, the next Thunderbolt device came up on its second lane only and could drop out again and again.** All
+  versions with networking are affected (0.3.0 to 0.3.2), until the Mac is restarted with an empty connector. With the new boot-arg
+  `-tbxrtpc` the plugin now cuts the power of the empty chip for 3 s once the computer is unplugged, and brings everything back: no
+  sleep, no restart. Made for the NUC8i5BEK and tested on macOS 26.7.5 only; where the firmware or Apple's drivers are not the
+  known ones, nothing is touched. Never while anything is plugged in, be it Thunderbolt, USB or a display.
+  See the [README](README.md#chip-reset-after-another-computer).
 - `tools/kcextract.py` stopped with an error for IOThunderboltFamily of macOS 26, because its header has no room for two more
   segments. The header now moves in front of the code. Addresses do not change, and the output for macOS 15.8.3 is the same as
   before.
+
+### Known limits
+- If the **other** computer restarts while connected, the network does not come back. Unplug the cable before the restart and plug it
+  in again when its desktop is back. What helps afterwards is in the [README](README.md#thunderbolt-networking).
+- The reset has not been tested with a display on the connector, or after a sleep of several hours.
+
+### Changed
+- Thunderbolt networking is no longer marked experimental. It still needs `-tbxbridge`, so nothing changes for those who only use
+  disks.
+
+### Added
+- Boot-args `-tbxrtpc` (chip reset) and `-tbxnoautocut` (only on request), and [`tools/rtpc.py`](tools/rtpc.py): state, on, off, on
+  request, and a check whether the power switch of this board can be used.
+- IORegistry: `Auto Cut`, `Auto Cut Why`, `Auto Cuts` and `Chip Needs Cut`; with `-tbxbridge` also `Lanes`, a record of what the two
+  lanes of the connector do.
+- For experiments, off by default: `debug.tbxtrial` changes single steps of the connection to another computer, `debug.tbxsnap` keeps
+  the router's registers for a comparison.
+- 146 more checks in `tests/`, now 337.
+- [docs/METHOD.md](docs/METHOD.md): a guide to the method behind this project, for making a kext of your own on other hardware.
+- [`examples/MyWatch`](examples/MyWatch/MyWatch.cpp): a small kext that only watches, as a starting point. It builds; it has not been
+  started on hardware.
 
 ## 0.3.2 — 2026-12-30
 
@@ -86,7 +109,7 @@ the plugin is meant to behave as 0.2.4.
 
 ### Tested
 - On hardware with macOS 26.7.5, a Windows 10 PC and a Samsung X5, always with `-tbxbridge`. Not run on macOS 15 hardware.
-  Details and measurements are in the [README](README.md#thunderbolt-networking-experimental).
+  Details and measurements are in the [README](README.md#thunderbolt-networking).
 
 ## 0.2.4 — 2026-12-23
 

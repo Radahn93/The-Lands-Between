@@ -26,7 +26,8 @@ Your hardware is a different one? How this was found and built is written up as 
 - [Development approach](#development-approach)
 - [Make it your own](#make-it-your-own)
 - [Status](#status)
-- [Thunderbolt networking (experimental)](#thunderbolt-networking-experimental)
+- [Thunderbolt networking](#thunderbolt-networking)
+- [Chip reset after another computer](#chip-reset-after-another-computer)
 - [Speed](#speed)
 - [Requirements and limits](#requirements-and-limits)
 - [Install](#install)
@@ -142,10 +143,28 @@ The code is under the BSD 3-Clause licence: take what you need, keep the copyrig
 |---|---|
 | Machine | Intel NUC8i5BEK (Bean Canyon), SMBIOS `Macmini8,1` |
 | Controller | Alpine Ridge C 2C / JHL6340 (NHI `8086:15d9`) |
-| macOS | 26.7.5 (25G450) with 0.2.4, 0.3.0 and 0.3.2; 15.8.3 (24H241) with 0.1.0. Both ship IOThunderboltFamily 9.3.3 and AppleThunderboltNHI 7.2.81, but the binaries differ |
+| macOS | 26.7.5 (25G450) with 0.2.4, 0.3.0, 0.3.2 and 0.4.0; 15.8.3 (24H241) with 0.1.0. Both ship IOThunderboltFamily 9.3.3 and AppleThunderboltNHI 7.2.81, but the binaries differ |
 | Boot loader | OpenCore with Lilu 1.7.2 ([example config](examples/README.md)) |
 | Device | Samsung Portable SSD X5 (Thunderbolt 3) |
-| Other computer | a notebook with Thunderbolt 3, running Windows 10 (0.3.0) or Ubuntu with Linux 7.0 (0.3.1, 0.3.2) |
+| Other computer | a notebook with Thunderbolt 3, running Windows 10 (0.3.0, 0.4.0) or Ubuntu with Linux 7.0 (0.3.1, 0.3.2, 0.4.0) |
+
+Verified on macOS 26.7.5 on 2026-12-31 with `-tbxbridge -tbxrtpc`, for the [chip reset](#chip-reset-after-another-computer) that is
+new in 0.4.0. The builds are internal ones made on the way: 0.4.0 has the same machine code as 0.3.11, and the code that
+switches the power has not changed since 0.3.8. "Fault" means that the X5 comes up on the second lane only:
+
+| Test | Build | Result |
+|---|---|---|
+| Ubuntu, then the X5 (fault), then a reset on request, then the X5 again | 0.3.8 | cured, 2 of 2: both lanes, no drop |
+| Ubuntu unplugged, nothing done by hand | 0.3.9 | the reset starts after 5 s, the connector is usable 23 s after the unplug, the X5 is fine |
+| X5 plugged in 4 s after Ubuntu, before the reset | 0.3.9 | fault; 5 s after the X5 is unplugged the reset follows, then it is fine |
+| X5 plugged in while the power is off | 0.3.9 | fine |
+| sleep / wake, and restart of the Mac, asked for during a reset | 0.3.9 | fine; the sleep waits 4.4 s |
+| Ubuntu plugged in again after a reset | 0.3.10 | network back: 12.9 to 13.3 Gb/s out, 10.1 to 10.2 Gb/s in |
+| USB SSD plugged in after Ubuntu | 0.3.11 | no reset while it is in; 5 s after it is out the reset follows, the X5 is fine |
+| Windows 10 unplugged | 0.3.11 | reset as expected, 3 of 3 |
+
+Not tested: the reset with a display on the connector, on any other computer, or on any other macOS than 26.7.5; a sleep of
+several hours after it.
 
 Verified on macOS 26.7.5 with 0.3.2 and with 0.3.1, the internal build before it, always with `-tbxbridge` set:
 
@@ -211,15 +230,26 @@ With no device attached:
 
 UIDs, the Domain UUID and the computer name are masked.
 
-## Thunderbolt networking (experimental)
+## Thunderbolt networking
 
-Off by default. With the boot-arg `-tbxbridge`, two computers joined by a Thunderbolt cable reach each other through
+Switched on with a boot-arg, so that nothing changes for those who only use disks. With the boot-arg `-tbxbridge`, two computers joined by a Thunderbolt cable reach each other through
 macOS's own **Thunderbolt Bridge** (`bridge0`). Apple's driver does the networking; the plugin supplies what is missing
 while the ICM is in charge: finding the peer, the UUID the peer knows this computer by, and the data path, which only the
 firmware can set up. How it works is described in [docs/DESIGN.md](docs/DESIGN.md#11-thunderbolt-networking).
 
-It has been tested against **one notebook**: with Windows 10 (0.3.0) and with Ubuntu (0.3.1 and 0.3.2). Ubuntu has mainly
-been used to measure speed, so treat that combination as less proven. Another Mac and two peers at once are untested.
+It has been tested against **one notebook**. With Windows 10 and with Ubuntu: connecting, unplugging and plugging in again, and a
+restart of the Mac. With Windows 10 also: sleep and cold boot of the Mac. Another Mac and two peers at once are untested.
+
+**Before the other computer restarts, unplug the cable, and plug it in again when its desktop is back.** If it restarts while
+connected, the network does not come back:
+
+| The other computer | What happens | What helps |
+|---|---|---|
+| Ubuntu (Linux 7.0) | it returns after about 2 s, but on the second lane only | unplug, wait about 40 s for the [chip reset](#chip-reset-after-another-computer), plug in |
+| Windows 10 | the link stays, but Windows does not log in again | unplugging alone does not help: restart Windows once more without the cable, then plug in |
+
+**After a Linux computer** the next Thunderbolt device may come up on one lane only. 0.4.0 cures that:
+[Chip reset after another computer](#chip-reset-after-another-computer).
 
 **Large packets.** macOS uses 1500-byte packets on the bridge, which held Windows → Mac at 2 Gb/s. Windows uses 65522.
 To raise the Mac's side at every start:
@@ -237,12 +267,43 @@ sometimes stood still for seconds while the others used the bandwidth.
 Tools: `tools/peer.py` shows how far the connection got, `tools/speed.py` measures with nothing but `curl` on the other
 side.
 
+## Chip reset after another computer
+
+New in 0.4.0, switched on with the boot-arg `-tbxrtpc` in addition to `-tbxbridge`. **Only for the NUC8i5BEK so far.**
+
+**The problem.** After the firmware has set up a network path to a Linux computer, the chip brings up whatever is plugged in next on its
+second lane only: the Samsung X5 then runs on one lane and may drop out again and again. It happened every time we tried it
+with Ubuntu, also with 0.3.2. It did not happen after Windows. Waiting does not help; a restart of the Mac with an empty
+connector does. Why the chip does this is not known.
+
+**What 0.4.0 does.** Once the other computer is unplugged and the connector has been empty for 5 s, Apple's drivers are brought to
+their idle state, the chip's power is cut for 3 s, and everything comes back. No sleep, no restart. The connector can be
+used again about 23 s after the unplug, sometimes 40 s. Anything plugged in a little too early is not disturbed; the reset then follows when
+it is out again.
+
+**When it does not act.**
+
+- Never while anything is plugged in, be it Thunderbolt, USB or a display. After USB or a display it waits until that is out.
+- Never after disks alone: only a computer with an approved network path counts.
+- Never if the firmware's methods, its settings, the power pin or Apple's drivers are not the known ones. Then it only says so
+  in the log.
+- After a reset that failed it stays off until the next start of the Mac.
+
+**Before you rely on it** on your own machine, back up your EFI, add the boot-arg, and ask whether the power switch is usable:
+
+```bash
+sudo python3 tools/rtpc.py look
+```
+
+`python3 tools/rtpc.py status` shows what the reset is doing, `sudo python3 tools/rtpc.py off` switches it off until the next start,
+and the boot-arg `-tbxnoautocut` for good. How it works: [docs/DESIGN.md](docs/DESIGN.md#12-chip-reset).
+
 ## Speed
 
 Measured on the NUC8i5BEK with macOS 26.7.5. Single runs of the same thing differ by several percent, runs on different days
 by more, so small differences mean nothing.
 
-**Between two computers** ([Thunderbolt networking](#thunderbolt-networking-experimental)): `iperf3`, one 20 Gb/s lane, MTU
+**Between two computers** ([Thunderbolt networking](#thunderbolt-networking)): `iperf3`, one 20 Gb/s lane, MTU
 65518 on the Mac. The other computer is the same notebook in both columns.
 
 | Gb/s | Windows 10 22H2 (build 19045), 0.3.0 | Ubuntu (Linux 7.0), 0.3.2 |
@@ -309,8 +370,9 @@ The plugin does not touch the data of a disk, and no version changed anything he
 - Not tested: docks, hubs, daisy chains, Thunderbolt 4 hubs on an Alpine Ridge host, DisplayPort
   tunnels. A device chained behind a dock may need the "hidden adapter" handling extended to each
   level; logs are welcome.
-- Thunderbolt networking is experimental and off by default ([details](#thunderbolt-networking-experimental)); lane
+- Thunderbolt networking needs the boot-arg `-tbxbridge` ([details](#thunderbolt-networking)); lane
   bonding between two computers is not available, so the link runs at 20 Gb/s.
+- The [chip reset](#chip-reset-after-another-computer) is made for the firmware of the NUC8i5BEK and tested on macOS 26.7.5 only.
 - Not supported: Target Disk Mode.
 
 ## Install
@@ -347,10 +409,12 @@ the plugin does not start in Safe Mode. To remove it, delete the `Kernel → Add
 | `-tbxnoallowall` | – | do not send the `ALLOW_ALL_DEVS` mailbox command |
 | `-tbxnodefer` | – | keep Apple's original sleep order (GO2SX before the ICM is unloaded) |
 | `-tbxnouuid` | – | do not derive a stable Domain UUID |
-| `-tbxbridge` | off | Thunderbolt networking with another computer (experimental). The three below only matter with it |
+| `-tbxbridge` | off | Thunderbolt networking with another computer. The five below only matter with it |
 | `-tbxnoretrain` | – | do not switch the lanes off and on once when another computer was already connected at boot or wake |
 | `-tbxtxe2e` | – | keep Apple's end-to-end flow control for sending (very slow with the tested PC) |
 | `tbxfast=` | 15 | work per frame that is left out, add up what you want: 1 = rebuilding the DMA object when sending, 2 = locking empty queues, 4 = rebuilding the DMA object when receiving, 8 = searching for an IOMMU; 0 = as Apple does it |
+| `-tbxrtpc` | off | [chip reset](#chip-reset-after-another-computer) after another computer (NUC8i5BEK only) |
+| `-tbxnoautocut` | – | with `-tbxrtpc`: no reset by itself, only on request |
 
 ## Diagnostics
 
@@ -379,7 +443,7 @@ GitHub Actions builds every push and attaches the zip to a release when a `v*` t
 ([`.github/workflows/build.yml`](.github/workflows/build.yml)).
 
 ```bash
-./tests/run.sh                                      # 191 checks in user space, no kext is loaded
+./tests/run.sh                                      # 337 checks in user space, no kext is loaded
 python3 tools/check26.py <kext binary> <BootKC> <Lilu binary>   # symbols against a kernel collection
 ```
 
@@ -396,6 +460,8 @@ TBICMBridge/          kext sources
   tbx_xlate.cpp         TX/RX translation, shadow table, packet trace
   tbx_icm.cpp           NHI MMIO, ICM mailbox and commands, events, sleep, IORegistry status
   tbx_bridge.cpp        Thunderbolt networking (-tbxbridge)
+  tbx_rtpc.cpp          chip reset: Apple's drivers go idle and come back (-tbxrtpc)
+  tbx_power.cpp         chip reset: the power switch of the NUC8i5BEK
   tbx.hpp, tbx_protocol.hpp   state and Thunderbolt / ICM protocol definitions
   Info.plist
 build.sh              command-line build (no Xcode project)
@@ -404,6 +470,7 @@ tools/                collect.sh (report), tbxtrace.py (trace decoder), kcextrac
                       check26.py (symbol check against a macOS build)
                       networking: peer.py (state), speed.py (speed test), bridge-mtu.sh (large packets at every start),
                       xdtrace.py / ringtrace.py / cpuprofile.py (Apple's trace points, ring use, kernel profile; need sudo)
+                      chip reset: rtpc.py (state, on/off, on request)
 docs/                 METHOD (guide to a kext of your own), DEVELOPMENT (how this one was built), DESIGN (technical reference),
                       English and Chinese
 examples/             MyWatch (starting point for your own kext), OpenCore snippet and the test machine's config.plist

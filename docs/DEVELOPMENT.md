@@ -360,6 +360,40 @@ Each shortcut was then switched off by itself while data was flowing (two rounds
 As expected, receiving did not become faster; the differences between 11.8 and 12.4 Gb/s are chance. With TCP the gain in sending
 shrinks to 7 % for one connection and disappears in the scatter for four.
 
+### 9.8 The second lane (0.4.0)
+
+With a Linux computer at the other end a fault showed up that Windows had never caused: whatever was plugged in next, a Samsung X5,
+came up on the second lane only and dropped out again and again. It took the internal builds 0.3.3 to 0.3.11 to get rid of it.
+
+**What was tried.** A bad contact and the orientation of the plug were ruled out. Telling the firmware another HopID did not cure it.
+0.3.6 could leave out or change single steps of the connection and keep all registers of the
+router for a comparison; nine rounds did not find the cause. What was certain: it takes an approved network path, waiting 160 s
+does not help, and a restart of the Mac with an empty connector does. Why the chip does it is still not known.
+
+**From a restart to a power cut.** A restart helps because the chip starts afresh, so the question became whether it can do that while
+macOS runs. Disassembly showed that Apple's drivers already know how to let go of this chip: they call `RTPC`, which a Mac has and the NUC
+does not.
+
+| Build | What was tried | Result |
+|---|---|---|
+| 0.3.7 | bring all drivers to that point and back, power left on | the whole PCI tree sleeps and comes back; the fault stays |
+| 0.3.8 | the same, and cut the power for 3 s in between | chip starts afresh, **fault cured, 2 of 2** |
+| 0.3.9 | do it by itself once the computer is unplugged | as hoped, also with a sleep, a restart or a plug at a bad moment; one bug, see below |
+| 0.3.10 | wait for the real sleep of the controller | the bug is gone, shown in the same situation |
+| 0.3.11 | after USB or a display: reset once they are out | works after a USB disk; released as 0.4.0 |
+
+**Two bugs that only the hardware showed:**
+
+- The first build of 0.3.8 could not read one firmware setting. Apple's `evaluateObject()` refuses names of more than four characters,
+  and the simulated kernel of the tests did not. The plugin now calls ACPICA itself, and the simulation refuses them too.
+- After Ubuntu had restarted while connected, something woke the controller just as Apple's idle timer fired. Apple then lets
+  the controller sleep at the second attempt. 0.3.9 did not unload the ICM there, cut the power all the same, and the connector stayed
+  dead until a restart. Now
+  the ICM must have been unloaded for this very sleep, otherwise the power stays on.
+
+**What is left.** If the other computer restarts while connected, it returns with the same fault (Ubuntu) or does not log in again
+(Windows). With the plug in, the board powers the chip itself, so there is nothing the Mac can cut: the cable has to come out.
+
 ## 10. Audits
 
 **Audit 1 (pre.9)**: every source file re-read line by line. No crash or hardware write leak was found;
@@ -408,7 +442,7 @@ default so a normal user gets only counters and the lifecycle log.
   Information output, `lateSleep took … ms` in the system log.
 - **Symbols.** Every build lists its undefined symbols; each was matched against the exports of the
   kernel, Lilu and IOPCIFamily. 0.1.0 uses exactly the same 338 external symbols as the
-  hardware-tested pre.8; 0.2.4 adds two (`IOLockTryLock`, `version_major`), 0.3.0 one more (`memcmp`), 0.3.2 none.
+  hardware-tested pre.8; 0.2.4 adds two (`IOLockTryLock`, `version_major`), 0.3.0 one more (`memcmp`), 0.3.2 none, 0.4.0 fourteen.
 - **Reproducible builds.** Two builds of the same source differ only in the linker-generated
   `LC_UUID`.
 - **Version rules.** `build.sh` fails if `OSBundleCompatibleVersion` exceeds `CFBundleVersion`, the
@@ -430,14 +464,17 @@ default so a normal user gets only counters and the lifecycle log.
 - Measure where the time goes before changing anything, and measure every change by itself.
 - "No effect" may mean that the change never ran. Count how often a hook is used before believing its measurement.
 - Code that never runs on Apple's hardware is untested code: "no IOMMU" was such a case.
+- A simulation is only as strict as its author. When the hardware refuses something that the tests allowed, correct the simulation as well.
+- If the cause stays hidden, ask what cures the fault and whether that can be had for less.
 
 ## 13. Open questions
 
 - Titan Ridge and other controllers: different `DRIVER_READY` layout.
 - Security levels SL2 / SL3 (key-based approval) are not implemented.
 - Docks and daisy chains: the "hidden adapter" fix currently looks only at the host router.
-- Networking has been tested with one Windows PC only. Open: another Mac, Linux, two peers at once, transfers of hours, a peer
-  that logs out by itself, and whether the firmware can bond both lanes between two computers.
+- Networking has been tested with one notebook only (Windows and Ubuntu). Open: another Mac, two peers at once, transfers of hours,
+  and whether the firmware can bond both lanes between two computers.
+- Why the chip uses only its second lane after a Linux computer (9.8), and whether other boards can cut its power.
 - Without flow control for sending, single connections can stall when several run in parallel to a slower peer.
 - Commands that Apple sends through a router's IECS mailbox are shadowed, not delivered; no side effect
   has been observed, but USB-C power-delivery behaviour is where to look if one appears.

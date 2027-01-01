@@ -45,6 +45,8 @@ Lilu 报告 kext 加载后，所有函数按符号名解析。核心钩子有一
 | IOThunderboltFamily | `IOThunderboltPath::activateSynchronous / deactivateSynchronous` | 仅 `-tbxbridge` | 得到网络路径，交给 ICM |
 | IOThunderboltFamily | `IOThunderboltTransmitQueue::enableE2EFlowControl` | 仅 `-tbxbridge` | 发送时不用端到端流量控制 |
 | IOThunderboltFamily | `IOThunderboltTransmitCommand::bindToMapper`、`IOThunderboltReceiveCommand::bindToMapper`、`IOThunderboltTransmitQueue::copyMapper`、`IOThunderboltReceiveQueue::copyMapper`（都仅 macOS 26）、`IOThunderboltCommandQueue::dequeueCommand` | 仅 `-tbxbridge` | 省掉每帧的无用工作 |
+| AppleThunderboltNHI | `AppleThunderboltNHIType3::sleep / enablePower` | 仅 `-tbxrtpc` | 得知苹果何时让控制器睡下，先卸载 ICM（第 12 节） |
+| AppleUSBXHCIPCI | `AppleUSBXHCIAR::callAcpiRtpcMethod` | 仅 `-tbxrtpc` | 得知芯片的 USB 部分何时空闲（第 12 节） |
 | 两者 | 扫描计数、`Controller::sleep`、NHI / HAL 睡眠各步 | 仅 `-tbxdiag` | 只记录，不改行为 |
 
 只调用、不挂钩的苹果函数包括 `IOThunderboltControlPath::completeCommand`、收发命令的访问函数、`IOThunderboltConfigReadCommand`
@@ -153,7 +155,8 @@ ICM 约需要 0.8 s。每次重试前，把 NHI 端口（由 `getNHIPort()` 取�
 
 ## 8. 安全措施
 
-- 一律按符号名解析；转译路径不用结构体偏移。0.3.0 唯一的例外是命令队列的链表头（第 11 节）：只有所属函数的机器码吻合时才使用。
+- 一律按符号名解析；转译路径不用结构体偏移。0.3.0 唯一的例外是命令队列的链表头（第 11 节）：只有所属函数的机器码吻合时才使用。0.4.0 在加了
+  `-tbxrtpc` 时多用两个标志，属于苹果的空闲计时器（第 12 节），条件相同。
 - 核心符号缺失、内存分配失败或挂钩失败：记一行日志，保持不启用。
 - NHI 不是 Alpine Ridge、ICM 未启用或不在 CM 模式：不握手。只要 `ICM_EN` 置位，或本次开机见过它置位，就保持转译。
   除了 EEPROM 控制寄存器（第 3 节），苹果的写不会到达 ICM 管理的路由器。
@@ -197,6 +200,8 @@ ICM 约需要 0.8 s。每次重试前，把 NHI 端口（由 `getNHIPort()` 取�
 | `Command Timeouts Restored` | 恢复成 100 ms 的命令数：macOS 26 上大于 0，macOS 15 上为 0 |
 | `Bridge`、`Bridge Peers`、`Bridge Path Up`、`Bridge Fast` | 网桥：是否开启、ICM 报告的电脑数、数据通道是否已批准、`tbxfast` |
 | 其余 `Bridge …`（仅 `-tbxbridge`） | 网桥计数：事件、代答、UUID 转换、批准、拆除、通道重置、省掉的绑定和映射器查找 |
+| `Auto Cut`、`Auto Cut Why`、`Auto Cuts`、`Chip Needs Cut`（仅 `-tbxrtpc`） | 芯片重置：状态、在等什么、开机以来的次数、是否需要做 |
+| `Lanes`（仅 `-tbxbridge`） | 接口两条通道的变化记录 |
 | `Log` | 最近 256 行生命周期日志 |
 | `Trace` | 最近 1024 个包（仅 `-tbxdiag` / `-tbxdbg`），用 `tools/tbxtrace.py` 解码 |
 
@@ -231,3 +236,33 @@ ICM 约需要 0.8 s。每次重试前，把 NHI 端口（由 `getNHIPort()` 取�
 - （8）每次绑定之前，队列都到注册表里查找映射器。查不到就记住这个队列没有，直到有路径接通或断开；查到的从不记。
 
 接收方向保留端到端流量控制，避免对方发来的数据超过缓冲。
+
+## 12. 芯片重置
+
+仅 `-tbxrtpc`。`tbx_rtpc.cpp` 负责判断和带动苹果的驱动，`tbx_power.cpp` 负责 NUC8i5BEK 的供电开关。
+
+**为什么需要。** 为一台 Linux 电脑执行过 `APPROVE_XDOMAIN` 之后，芯片会让下一个设备只在第二条通道上训练（ICM 报告 `link 2`）。
+等待没有用，只让驱动空闲也没有用，断电才有用。
+
+**Mac 上的做法。** 用这颗芯片的 Mac 上，苹果的 NHI 驱动和芯片的 USB 控制器驱动在空闲后都会调用 ACPI 方法 `RTPC(0)`，平台随后断电；再次使用前调用 `RTPC(1)`。
+NUC 没有这个方法，驱动也就走不到那一步。一轮重置把驱动带到那里，并替平台完成它那一半：
+
+1. 检查所有条件（见下）。让芯片的 USB 端口睡眠，并启动苹果自己的 10 s NHI 空闲计时器。
+2. 计时器到点、苹果让 NHI 睡眠时，先卸载 ICM，和系统睡眠时一样。
+3. 等芯片的所有 PCI 设备都到状态 0，这时 macOS 已经保存了它们的配置。
+4. `\_SB.TBFP(0, 1)`：主板断电，约 0.1 s 后根端口的链路断开。等 3 s。
+5. `\_SB.TBFP(1, 1)`：等链路恢复，给固件 3 s 启动，直到芯片重新报出自己的 ID。
+6. 这之后才唤醒驱动。macOS 恢复配置，ICM 握手和睡眠唤醒后一样。
+
+**什么时候自动做。** 上次重置之后批准过某台电脑的路径，并且接口空满 5 s。做一次就够。接口空着时系统睡眠也会让芯片复位，插件从链路控制器的一个寄存器看出来，
+就不再重置。
+
+**什么情况会阻止它。** 断电之前逐项检查：
+
+- 接口上有东西：雷电设备、USB 设备、正在使用的显示输出，或者插头寄存器的读数不是空接口的样子。插着线时主板会自己给芯片供电，断电本来也不起作用。
+- 没有 `TBFP` 或 `TINI`、固件设置指向别的根端口、供电引脚不是输出，或者读出来不是"开"。
+- 苹果空闲计时器的代码和已知的不一样。
+- 这一次睡眠没有先卸载 ICM。否则固件重新启动后，插件不会再和它握手。
+- 系统正要睡眠、重启或关机。已经在做的，先恢复供电和驱动，系统最多等 20 s。
+
+**出错时。** 恢复供电后芯片没有应答，就什么都不唤醒：睡着的驱动不会去读一颗没有反应的芯片。一次重置失败，或者连续三轮没有走到断电那一步，自动功能就停用到下次开机。

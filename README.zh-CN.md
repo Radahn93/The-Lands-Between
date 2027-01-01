@@ -23,7 +23,8 @@ Intel Alpine Ridge 控制器上，同时控制器的固件连接管理器（ICM�
 - [研发思路](#研发思路)
 - [做成你自己的 kext](#做成你自己的-kext)
 - [当前状态](#当前状态)
-- [雷雳网桥（实验）](#雷雳网桥实验)
+- [雷雳网桥](#雷雳网桥)
+- [接过电脑后重置芯片](#接过电脑后重置芯片)
 - [速度](#速度)
 - [要求与限制](#要求与限制)
 - [安装](#安装)
@@ -120,10 +121,26 @@ flowchart LR
 |---|---|
 | 机器 | Intel NUC8i5BEK（Bean Canyon），SMBIOS `Macmini8,1` |
 | 控制器 | Alpine Ridge C 2C / JHL6340（NHI `8086:15d9`） |
-| 系统 | 0.2.4、0.3.0 和 0.3.2 用 macOS 26.7.5（25G450），0.1.0 用 15.8.3（24H241）。两者的 IOThunderboltFamily 都是 9.3.3，AppleThunderboltNHI 都是 7.2.81，但二进制不同 |
+| 系统 | 0.2.4、0.3.0、0.3.2 和 0.4.0 用 macOS 26.7.5（25G450），0.1.0 用 15.8.3（24H241）。两者的 IOThunderboltFamily 都是 9.3.3，AppleThunderboltNHI 都是 7.2.81，但二进制不同 |
 | 引导 | OpenCore + Lilu 1.7.2（[示例配置](examples/README.md#简体中文)） |
 | 设备 | 三星 Portable SSD X5（雷电 3） |
-| 另一台电脑 | 一台带雷电 3 的笔记本，装 Windows 10（0.3.0）或 Ubuntu、Linux 7.0（0.3.1、0.3.2） |
+| 另一台电脑 | 一台带雷电 3 的笔记本，装 Windows 10（0.3.0、0.4.0）或 Ubuntu、Linux 7.0（0.3.1、0.3.2、0.4.0） |
+
+0.4.0 新增的[芯片重置](#接过电脑后重置芯片)，2026-12-31 在 macOS 26.7.5 上验证，启动参数是 `-tbxbridge -tbxrtpc`。表里是途中的内部构建：
+0.4.0 的机器码和 0.3.11 完全相同，其中负责断电的代码从 0.3.8 起没有变过。"故障"指 X5 只走第二条通道：
+
+| 测试 | 构建 | 结果 |
+|---|---|---|
+| 接过 Ubuntu 后插 X5（出现故障），手动重置，再插 X5 | 0.3.8 | 恢复，2 次中的 2 次：两条通道都通，不掉线 |
+| 拔掉 Ubuntu，什么都不做 | 0.3.9 | 5 s 后开始重置，拔掉后 23 s 接口可用，X5 正常 |
+| 拔掉 Ubuntu 后 4 s，重置之前就插上 X5 | 0.3.9 | 出现故障；拔掉 X5 后 5 s 自动补做重置，再插正常 |
+| 断电途中插入 X5 | 0.3.9 | 正常 |
+| 重置途中让 Mac 睡眠再唤醒、让 Mac 重启 | 0.3.9 | 正常；睡眠会等 4.4 s |
+| 重置之后再接上 Ubuntu | 0.3.10 | 网络恢复：发送 12.9 到 13.3 Gb/s，接收 10.1 到 10.2 Gb/s |
+| 接过 Ubuntu 后插 USB 固态硬盘 | 0.3.11 | 插着时不重置；拔掉 5 s 后自动重置，X5 正常 |
+| 拔掉 Windows 10 | 0.3.11 | 都按预期重置，3 次中的 3 次 |
+
+没有测过：接口上接着显示器时的情况、别的电脑、26.7.5 以外的 macOS，以及重置之后睡眠几小时。
 
 在 macOS 26.7.5 上验证过 0.3.2，以及它之前的内部构建 0.3.1，测试时都加了 `-tbxbridge`：
 
@@ -182,14 +199,23 @@ ICM 命令失败和 CRC 错误都是 0 次。没有测过：0.3.0 及之后的�
 
 截图里的 UID、Domain UUID 和电脑名称已遮挡。
 
-## 雷雳网桥（实验）
+## 雷雳网桥
 
-默认关闭。加启动参数 `-tbxbridge` 后，用雷电线直连的两台电脑可以通过 macOS 自带的**雷雳网桥**（`bridge0`）互相访问。
+用启动参数打开，只接硬盘的人不受影响。加启动参数 `-tbxbridge` 后，用雷电线直连的两台电脑可以通过 macOS 自带的**雷雳网桥**（`bridge0`）互相访问。
 网络本身由苹果的驱动完成，插件只补上 ICM 掌控时缺的几件事：找到对方、对方用来识别本机的 UUID，以及只有固件才能建立的数据通道。
 原理见 [docs/DESIGN.zh-CN.md](docs/DESIGN.zh-CN.md#11-雷雳网桥)。
 
-只对着**一台笔记本**测过：装 Windows 10 时用 0.3.0，装 Ubuntu 时用 0.3.1 和 0.3.2。Ubuntu 主要用来测速度，验证得没有 Windows 充分。
+对着**一台笔记本**测过。装 Windows 10 和装 Ubuntu 时都测了：连接、拔掉再插、Mac 重启。Mac 的睡眠和冷启动是对着 Windows 10 测的。
 没有测过另一台 Mac，以及同时接两台电脑。
+
+**对方电脑重启之前，先拔掉线，等它回到桌面再插上。** 如果连着线重启，网络不会恢复：
+
+| 对方电脑 | 现象 | 怎么恢复 |
+|---|---|---|
+| Ubuntu（Linux 7.0） | 约 2 s 后连回来，但只走第二条通道 | 拔掉，等约 40 s 让[芯片重置](#接过电脑后重置芯片)完成，再插上 |
+| Windows 10 | 链路还在，但 Windows 不再登录 | 只拔插没有用：拔着线把 Windows 再重启一次，然后插上 |
+
+**接过 Linux 电脑之后**，下一个雷电设备可能只走一条通道。0.4.0 解决了这个问题，见[接过电脑后重置芯片](#接过电脑后重置芯片)。
 
 **大包。** macOS 在网桥上默认用 1500 字节的包，Windows → Mac 因此只有 2 Gb/s；Windows 用的是 65522。让 Mac 每次开机自动调大：
 
@@ -204,11 +230,37 @@ sudo sh tools/bridge-mtu.sh install      # 只装一个 LaunchDaemon，把 MTU �
 
 工具：`tools/peer.py` 显示连接进行到哪一步；`tools/speed.py` 测速，对方只需要 `curl`。
 
+## 接过电脑后重置芯片
+
+0.4.0 新增，在 `-tbxbridge` 之外再加启动参数 `-tbxrtpc` 打开。**目前只适用于 NUC8i5BEK。**
+
+**问题。** 固件为一台 Linux 电脑建立过网络路径之后，芯片会让下一个插上的设备只走第二条通道：三星 X5 因此只有一条通道，还可能反复掉线。
+对着 Ubuntu 每次都会出现，0.3.2 也有这个问题；接过 Windows 之后没有出现。等待没有用，接口空着重启 Mac 才能恢复。芯片为什么会这样，还不知道。
+
+**0.4.0 的做法。** 对方电脑拔掉、接口空满 5 s 后，先让苹果的驱动进入空闲状态，再给芯片断电 3 s，然后全部恢复，不用睡眠，也不用重启。
+拔掉后约 23 s 接口可以再用，有时要 40 s。插早了的设备不会被打扰，等它拔掉后再补做重置。
+
+**什么时候不动作。**
+
+- 接口上插着任何东西时绝不断电，不管是雷电设备、USB 还是显示器。用过 USB 或显示器的，等拔掉后再做。
+- 只接过硬盘时不做：只有批准过网络路径的电脑才算。
+- 固件里的方法、设置、供电引脚或者苹果的驱动和已知的不一样时，绝不断电，只在日志里说明。
+- 有一次重置失败，就停用到下次重启 Mac。
+
+**在你自己的机器上使用之前**，先备份 EFI，加上启动参数，再查一下供电开关能不能用：
+
+```bash
+sudo python3 tools/rtpc.py look
+```
+
+`python3 tools/rtpc.py status` 显示重置进行到哪一步；`sudo python3 tools/rtpc.py off` 临时关闭，重启 Mac 后恢复；长期关闭用启动参数 `-tbxnoautocut`。
+原理见 [docs/DESIGN.zh-CN.md](docs/DESIGN.zh-CN.md#12-芯片重置)。
+
 ## 速度
 
 都在 NUC8i5BEK、macOS 26.7.5 上实测。同一项每次测会差百分之几，不同日期测的差得更多，所以小的差别不说明问题。
 
-**两台电脑之间**（[雷雳网桥](#雷雳网桥实验)）：`iperf3`，单通道 20 Gb/s，Mac 的 MTU 是 65518。两列里的对方是同一台笔记本。
+**两台电脑之间**（[雷雳网桥](#雷雳网桥)）：`iperf3`，单通道 20 Gb/s，Mac 的 MTU 是 65518。两列里的对方是同一台笔记本。
 
 | Gb/s | Windows 10 22H2（内部版本 19045），0.3.0 | Ubuntu（Linux 7.0），0.3.2 |
 |---|---|---|
@@ -265,7 +317,8 @@ Windows 偏慢的原因，目前查到这些：
 - 机器上的 PCIe 热插拔要先能通过 ACPI 正常工作，TBICMBridge 不替代它。
 - 没测过：dock、hub、菊花链、接在 Alpine Ridge 主机上的雷电 4 hub、DisplayPort 隧道。串在 dock 后面的设备可能需要把
   "隐藏适配器"的处理扩展到每一级，欢迎提供日志。
-- 雷雳网桥是实验功能，默认关闭（[说明](#雷雳网桥实验)）；两台电脑之间不能合并双通道，所以线路是 20 Gb/s。
+- 雷雳网桥要加启动参数 `-tbxbridge`（[说明](#雷雳网桥)）；两台电脑之间不能合并双通道，所以线路是 20 Gb/s。
+- [芯片重置](#接过电脑后重置芯片)是针对 NUC8i5BEK 的固件做的，只在 macOS 26.7.5 上测过。
 - 不支持：目标磁盘模式。
 
 ## 安装
@@ -301,10 +354,12 @@ Windows 偏慢的原因，目前查到这些：
 | `-tbxnoallowall` | — | 不发 mailbox `ALLOW_ALL_DEVS` |
 | `-tbxnodefer` | — | 保持苹果原来的睡眠顺序（先 GO2SX 后卸载 ICM） |
 | `-tbxnouuid` | — | 不推导固定的 Domain UUID |
-| `-tbxbridge` | 关 | 与另一台电脑的雷雳网桥（实验）。下面三项只在加了它时有意义 |
+| `-tbxbridge` | 关 | 与另一台电脑的雷雳网桥。下面五项只在加了它时有意义 |
 | `-tbxnoretrain` | — | 开机或唤醒时已经接着另一台电脑的，不把通道关开一次 |
 | `-tbxtxe2e` | — | 发送时保留苹果的端到端流量控制（对着测试用的 PC 非常慢） |
 | `tbxfast=` | 15 | 每帧省掉的工作，把要的数字相加：1 = 发送时重建 DMA 对象，2 = 给空队列上锁，4 = 接收时重建 DMA 对象，8 = 查找 IOMMU；0 = 按苹果的做法 |
+| `-tbxrtpc` | 关 | 接过电脑后[重置芯片](#接过电脑后重置芯片)（仅 NUC8i5BEK） |
+| `-tbxnoautocut` | — | 加了 `-tbxrtpc` 时：不自动重置，只在手动要求时做 |
 
 ## 诊断
 
@@ -331,7 +386,7 @@ ioreg -l -r -c IOThunderboltController | grep -A60 '"TBICMBridge"'
 （[`.github/workflows/build.yml`](.github/workflows/build.yml)）。
 
 ```bash
-./tests/run.sh                                      # 191 项用户态检查，不加载 kext
+./tests/run.sh                                      # 337 项用户态检查，不加载 kext
 python3 tools/check26.py <kext 二进制> <BootKC> <Lilu 二进制>   # 对照内核集合核对符号
 ```
 
@@ -346,6 +401,8 @@ TBICMBridge/          kext 源码
   tbx_xlate.cpp         发送/接收转译、影子表、包轨迹
   tbx_icm.cpp           NHI MMIO、ICM mailbox 和命令、事件、睡眠、IORegistry 状态
   tbx_bridge.cpp        雷雳网桥（-tbxbridge）
+  tbx_rtpc.cpp          芯片重置：让苹果的驱动空闲下来再恢复（-tbxrtpc）
+  tbx_power.cpp         芯片重置：NUC8i5BEK 的供电开关
   tbx.hpp, tbx_protocol.hpp   状态定义和雷电 / ICM 协议定义
   Info.plist
 build.sh              命令行编译（不需要 Xcode 工程）
@@ -354,6 +411,7 @@ tools/                collect.sh（收集报告）、tbxtrace.py（轨迹解码�
                       check26.py（对照某个 macOS 版本核对符号）
                       网桥：peer.py（状态）、speed.py（测速）、bridge-mtu.sh（每次开机设置大包）、
                       xdtrace.py / ringtrace.py / cpuprofile.py（苹果的跟踪点、收发环占用、内核采样，需要 sudo）
+                      芯片重置：rtpc.py（状态、开关、手动执行）
 docs/                 METHOD（做成你自己的 kext）、DEVELOPMENT（研发过程）、DESIGN（技术参考），中英两版
 examples/             MyWatch（写自己的 kext 的起点）、OpenCore 配置片段和测试机的 config.plist（已去掉机器标识）
 ```
