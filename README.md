@@ -92,7 +92,7 @@ Tunnels stay with the ICM. PCIe hot-plug keeps going through your existing ACPI 
 
 ## The direction came from a person
 
-The code here was written by an AI. What it should do, and the ideas that decided the outcome, came from
+What this project should do, and the ideas that decided the outcome, came from
 [Radahn93](https://github.com/Radahn93), who owns the machine and ran every test on it:
 
 | The direction Radahn93 set | What became of it |

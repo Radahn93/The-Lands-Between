@@ -83,7 +83,7 @@ flowchart LR
 
 ## 方向由人来定
 
-这里的代码是 AI 写的。要做成什么样，以及几个决定成败的想法，来自 [Radahn93](https://github.com/Radahn93)：机器是 Radahn93 的，每一次真机测试也是 Radahn93 做的。
+这个项目要做成什么样，以及几个决定成败的想法，来自 [Radahn93](https://github.com/Radahn93)：机器是 Radahn93 的，每一次真机测试也是 Radahn93 做的。
 
 | Radahn93 定下的方向 | 后来变成了什么 |
 |---|---|
