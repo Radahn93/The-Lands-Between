@@ -371,9 +371,10 @@ router for a comparison; nine rounds did not find the cause. What was certain: i
 does not help, and a restart of the Mac with an empty connector does. Why the chip does it is still not known.
 
 **From a restart to a power cut.** Comparing registers had led nowhere, and the way out was a different question. Radahn93 asked whether the
-fault could be cured from the Mac's side alone by cutting the controller's power, with the plugin knowing about it and telling Apple's
-drivers gently, the way a Mac does it with the ACPI method `RTPC`. Before any code was written, a restart with an empty connector showed
-that a fresh start is all the chip needs. Disassembly showed that Apple's drivers already know how to let go of this chip: they call `RTPC`, which a Mac has and the NUC
+fault could be cured from the Mac's side alone: cut the controller's power, with the plugin standing in for the ACPI method `RTPC` that
+the NUC lacks, so that Apple's drivers stop by themselves first. Before any code was written, a restart with an empty connector showed
+that a fresh start is all the chip needs. Disassembly showed that Apple's drivers already know how to let go of this chip: once they have
+stopped, they call `RTPC(0)` themselves, which means "I am done, the power may go". A Mac has this method and the NUC
 does not.
 
 | Build | What was tried | Result |

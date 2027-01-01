@@ -243,7 +243,7 @@ AI read the binaries, wrote the code and the documents, and did the audits. You 
 this helped:
 
 - **Set the direction yourself, in one sentence.** Two ideas decided this project: to translate between the two managers so that neither
-  replaces the other, and to cut the controller's power while telling Apple's drivers the way a Mac does. The second one came after nine rounds of
+  replaces the other, and to cut the controller's power once Apple's drivers have stopped by themselves, as on a Mac. The second one came after nine rounds of
   comparing registers had found nothing. Finding the functions for it was work for the AI; asking the question was not.
 - **Give it data, not descriptions.** The folder from `collect.sh` instead of "it still doesn't work".
 - **Ask for the place.** "Which function, in which macOS version, shows that?" An answer without a place is a guess, however certain
