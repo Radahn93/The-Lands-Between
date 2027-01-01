@@ -15,8 +15,10 @@
 //  - AppleUSBHostPort::forcePower(0) on every port leaves AppleUSBXHCIAR nothing to stay up for. On its way down
 //    lowerOnePowerStateTo(1) calls callAcpiRtpcMethod(0), on its way up raiseOnePowerStateTo(2) calls it with 1.
 //    A Type-C port of a Mac does the same when its cable is pulled (cableChangeOccurred: forcePower(0, 1000)).
-//  - AppleThunderboltNHIIntelPCI::startPowerSavingsTimer() arms a 10 s timer (boot-arg tbrtpctime, in us) if the byte
-//    at +0xf8 is set. Without RTPC in ACPI setupPowerSavings() clears it, so it never runs here. The timer switches
+//  - AppleThunderboltNHIIntelPCI::startPowerSavingsTimer() arms a timer if the byte at +0xf8 is set. Its length is the
+//    field at +0xf4, in us: 10 s, or boot-arg tbrtpctime in ms. Nothing else reads that field, and it is read anew
+//    each time. So a round can have a shorter one and put Apple's back afterwards.
+//    Without RTPC in ACPI setupPowerSavings() clears the byte, so the timer never runs here. It switches
 //    the HAL and the hot-plug bridges off; NHIType3::sleep() then ends with enablePower(0) = RTPC(0).
 //  - exitPowerSavings(true) is the way back, called by Apple from a thread call without a lock (doorbellCallback).
 //    The first thing it does is to cancel the timer. Apple does the same by itself when a device appears
@@ -41,6 +43,7 @@ enum : uint32_t { kPortOff = 0, kPortOn = 3, kHalOff = 0, kHalOn = 3, kXhcOff = 
 static constexpr uint32_t kMaxWatched = 16, kMaxPorts = 4;
 static constexpr uint32_t kLcFresh = 0x01003300;           // switch +0x1a0 after a boot or a sleep, before any partner
 static constexpr size_t kDoPowerSavings = 0xf8;           // bytes in AppleThunderboltNHIIntelPCI, see rtpcTimerKnown()
+static constexpr size_t kTimerLength = 0xf4;              // uint32_t, us, see rtpcLengthKnown()
 static constexpr size_t kInPowerSavings = 0xf9;           // set when the timer fires, before the NHI is sent to sleep
 
 struct Watched {
@@ -61,6 +64,8 @@ static bool      gDpCame = false, gTbtCame = false;       // something appeared 
 static IOPCIDevice *gRoot = nullptr, *gChip = nullptr;    // root port and the chip's upstream port; retained in gW
 static uint32_t  gEvents = 0;                              // g.rtpc.events when the connector was found empty
 static uint32_t  gChipId = 0, gBuses = 0, gLcBefore = 0;
+static uint32_t  gTimerMs = 0, gOffMs = 0;                // of the round that runs
+static bool      gChanged = false;                       // the last look before the cut found the connector no longer empty
 
 static uint64_t nowMs() {
 	uint64_t ns = 0;
@@ -83,6 +88,21 @@ bool rtpcTimerKnown(const uint8_t *code) {
 	for (uint32_t i = 0; i < 0x140; i++)
 		if (!memcmp(code + i, want, sizeof(want)))
 			return !memcmp(code + i + sizeof(want) + 1, next, sizeof(next));   // + the jump's distance
+	return false;
+}
+
+// A little further on it loads the length for the timer: movl 0xf4(%rbx), %esi.
+bool rtpcLengthKnown(const uint8_t *code) {
+	static const uint8_t check[] {0xf6, 0x83, kDoPowerSavings, 0, 0, 0, 1, 0x74};
+	static const uint8_t load[] {0x8b, 0xb3, kTimerLength, 0, 0, 0};
+	if (!rtpcTimerKnown(code))
+		return false;
+	uint32_t at = 0;
+	while (memcmp(code + at, check, sizeof(check)))
+		at++;
+	for (uint32_t i = at; i < at + 0x60; i++)
+		if (!memcmp(code + i, load, sizeof(load)))
+			return true;
 	return false;
 }
 
@@ -110,12 +130,14 @@ void rtpcNhiSleeping(void *nhi) {
 		TBXLOG("rtpc: this sleep is not the timer's, the ICM stays loaded");   // woken again, or the system's own
 		return;
 	}
+	// Woken and asleep again without a handshake in between: it is still unloaded, there is nothing to confirm.
+	const bool still = g.rtpc.unloaded && g.icmState == IcmState::Unloaded;
 	g.rtpc.moving = true;                                  // until the new epoch is noted it is no surprise
 	g.rtpc.hold = true;                                    // nobody talks to the NHI until it is told to come back
-	icmBeforeSleep();
+	g.rtpc.unloaded = icmBeforeSleep() || still;
 	g.rtpc.epoch = g.powerEpoch;
 	__atomic_store_n(&g.rtpc.moving, false, __ATOMIC_RELEASE);
-	TBXLOG("rtpc: NHI goes to sleep, ICM unloaded before it");
+	TBXLOG("rtpc: NHI goes to sleep, ICM %s before it", g.rtpc.unloaded ? "unloaded" : "did NOT confirm that it was unloaded");
 }
 
 void rtpcNhiPower(bool on) {
@@ -139,8 +161,8 @@ void rtpcXhcPower(uint32_t on) {
 }
 
 // Only after Thunderbolt: the firmware reported a partner on the connector and then its end. While USB or DP is on it
-// nothing ever starts (TbtOther). Once that is out again, it counts as empty only if a computer left the chip dirty:
-// see rtpcPortTick(). A connector that is used for USB or DP alone never gets a round.
+// nothing ever starts (TbtOther). Once that is out again, it counts as empty only if the chip needs a cut: see
+// rtpcPortTick(). A connector that is used for USB or DP alone never gets a round.
 void rtpcTbtEvent(bool there) {
 	__atomic_fetch_add(&g.rtpc.events, 1, __ATOMIC_ACQ_REL);
 	if (there) {
@@ -321,7 +343,7 @@ static void sample() {
 	}
 }
 
-static bool came() { return gDpCame || gTbtCame; }
+static bool came() { return gDpCame || gTbtCame || gChanged; }
 // Awake again although the power is about to go or gone: hold ends with the wake scan.
 static bool woken() { return g.rtpc.phase == RtpcPowerOff && !g.rtpc.hold; }
 static bool interrupted() {
@@ -386,7 +408,22 @@ static bool portsTo(uint32_t state, uint32_t ms) {
 
 // kGoneWait: 0.1 s in all cuts so far. It stays if something was plugged in a moment ago: the board then powers it itself.
 enum class Cut { None, Kept, Done, Lost };                 // None: not tried. Kept: it stayed on although it was told to go
+static constexpr uint32_t kAppleTimer = 10000;            // what Apple's idle timer has without us
 static constexpr uint32_t kTimerWait = 40000, kGoneWait = 5000, kOffTime = 3000, kLinkWait = 5000, kSettle = 3000;
+
+// Right before the cut. The chip sleeps, so its registers cannot be asked any more, but macOS and the firmware's reports can.
+static const char *changedMeanwhile() {
+	if (g.rtpc.events != gEvents || g.rtpc.tbt != TbtGone)
+		return "a Thunderbolt partner was there meanwhile";
+	if (usbOnPort())
+		return "a USB device is on it";
+	switch (dpOnUsbC()) {
+		case Dp::Display: return "a DP display is on it";
+		case Dp::Unknown: return "the DP output cannot be judged";
+		case Dp::None: break;
+	}
+	return nullptr;
+}
 
 static bool allOff() {
 	for (uint32_t i = 0; i < gWatched; i++)
@@ -431,6 +468,15 @@ static Cut powerCycle() {
 		TBXLOG("rtpc: the root port does not show its link: the power stays on");
 		return Cut::None;
 	}
+	if (!g.rtpc.unloaded) {
+		TBXLOG("rtpc: the firmware did not confirm that it is unloaded: the power stays on");
+		return Cut::None;
+	}
+	if (const char *why = changedMeanwhile()) {
+		TBXLOG("rtpc: %s: the power stays on", why);
+		gChanged = true;
+		return Cut::None;
+	}
 	const int r = powerForce(false);
 	TBXLOG("rtpc: +%llu ms power off -> 0x%x", (unsigned long long)(nowMs() - gStart), r);
 	bool gone = false;
@@ -439,7 +485,7 @@ static Cut powerCycle() {
 		gone = powerLink(gRoot) == 0;
 		TBXLOG("rtpc: +%llu ms the chip %s", (unsigned long long)(nowMs() - gStart), gone ? "is gone" : "is still there");
 		if (gone)
-			waitFor(kOffTime, [] { return interrupted(); });
+			waitFor(gOffMs, [] { return interrupted(); });
 	}
 	if (!powerBack())
 		return Cut::Lost;
@@ -450,7 +496,9 @@ static void rtpcThread(thread_call_param_t, thread_call_param_t) {
 	const uint32_t what = g.rtpc.what, events = gEvents;
 	IOService *nhi = nhiDriver();
 	uint8_t *savings = nhi ? reinterpret_cast<uint8_t *>(nhi) + kDoPowerSavings : nullptr;   // checked if it is needed
+	uint32_t *length = nhi ? reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(nhi) + kTimerLength) : nullptr, apples = 0;
 	bool usbDown = false, tbtDown = false, ok = true, lost = false, cut = false, disturbed = false, bad = false, kept = false;
+	bool ours = false, tooShort = false;                   // the timer's length is ours, Apple's is in `apples`
 
 	if (what & RtpcUsb) {
 		g.rtpc.phase = RtpcUsbDown;
@@ -468,8 +516,13 @@ static void rtpcThread(thread_call_param_t, thread_call_param_t) {
 	if ((what & RtpcTbt) && ok && !interrupted()) {
 		g.rtpc.phase = RtpcTbtDown;
 		g.rtpc.entering = true;
+		if (g.rtpc.lengthKnown && gTimerMs != kAppleTimer) {
+			apples = *length;
+			*length = gTimerMs * 1000;                     // also for a second go, which Apple starts by itself
+			ours = true;
+		}
 		*savings = 1;
-		g.fn.nhiStartPowerSavingsTimer(nhi);               // Apple's own idle timer, 10 s; it may take a second or third go
+		g.fn.nhiStartPowerSavingsTimer(nhi);               // Apple's own idle timer; it may take a second or third go
 		// hold: the ICM was unloaded for this very sleep. Without it the chip must keep its power: nobody would shake
 		// hands with the new firmware afterwards, and the connector would be dead until a restart (seen in a test build).
 		tbtDown = waitFor(kTimerWait, [] { return interrupted() || (g.rtpc.hold && g.rtpc.nhiOff && stateOf(gHal) == kHalOff); }) && !interrupted();
@@ -484,7 +537,7 @@ static void rtpcThread(thread_call_param_t, thread_call_param_t) {
 		kept = c == Cut::Kept;
 		ok = cut && !interrupted();
 		if (cut)                                           // now, not at the end: a computer may be back before that
-			g.rtpc.dirty = false;
+			g.rtpc.dirty = g.rtpc.device = false;
 	} else if (ok) {
 		g.rtpc.phase = RtpcBothDown;
 		waitFor(5000, [] { return interrupted(); });       // the bridges follow on their own
@@ -499,6 +552,8 @@ static void rtpcThread(thread_call_param_t, thread_call_param_t) {
 	if (lost) {
 		g.rtpc.entering = false;
 		*savings = 0;
+		if (ours)
+			*length = apples;
 		g.rtpc.tbt = TbtNone;
 		if (!g.shutdown)
 			TBXLOG("rtpc: the chip did NOT come back. Its drivers stay asleep: plug nothing in, restart the Mac");
@@ -511,6 +566,8 @@ static void rtpcThread(thread_call_param_t, thread_call_param_t) {
 	if (!g.shutdown && (what & RtpcTbt)) {
 		g.rtpc.entering = false;
 		*savings = 0;                                      // first: the timer must not start again behind our back
+		if (ours)
+			*length = apples;
 		g.fn.nhiExitPowerSavings(nhi, true);
 		const bool up = waitFor(15000, [] { return stateOf(gHal) == kHalOn; });
 		rtpcNhiAwake();                                    // also if it is not: from here on the usual checks apply
@@ -558,12 +615,17 @@ static void rtpcThread(thread_call_param_t, thread_call_param_t) {
 			TBXLOG("rtpc: link controller %08x before, %08x now (0x%x): the chip %s", gLcBefore, lc, e,
 			       e != kIOReturnSuccess ? "does not say" : same ? "kept its state, that was no real power cut" :
 			       lc == kLcFresh ? "started afresh" : "has other values than after a start");
-			bad |= same && cut;
+			tooShort = same && cut && gOffMs < kOffTime;   // not long enough for it: once more, with the time that is known to do
+			bad |= same && cut && !tooShort;
 			if (same && cut)
 				g.rtpc.dirty = true;
+			if (tooShort) {
+				g.rtpc.offMs = kOffTime;
+				TBXLOG("rtpc: %u ms without power are too short, from now on %u ms again", gOffMs, kOffTime);
+			}
 		}
 	}
-	ok &= !bad;
+	ok &= !bad && !tooShort;
 	TBXLOG("rtpc: round %u over: %s. RTPC calls: Thunderbolt off %u on %u, USB-C off %u on %u", what,
 	       ok ? "everything as hoped" : "NOT everything worked, see above",
 	       g.rtpc.nhiOff, g.rtpc.nhiOn, g.rtpc.xhcOff, g.rtpc.xhcOn);
@@ -577,7 +639,7 @@ static void rtpcThread(thread_call_param_t, thread_call_param_t) {
 		TBXLOG("rtpc: no more automatic cuts before the next start of the Mac");
 	}
 	unclaim();
-	if (g.rtpc.dirty)                                      // given up because something came, and it is gone already
+	if (rtpcNeedsCut())                                    // given up because something came, and it is gone already
 		autoArm(kEmptyFor);
 	schedulePublish();
 }
@@ -593,7 +655,7 @@ void rtpcPortTick() {
 		return;
 	letGo();
 	collect(rootPort(), 0);
-	const bool usb = usbOnPort(), dirty = g.rtpc.dirty;
+	const bool usb = usbOnPort(), dirty = rtpcNeedsCut();
 	const Dp dp = dpOnUsbC();
 	if (usb || dp == Dp::Display) {
 		if (tbt == TbtGone && seen(TbtGone, TbtOther))
@@ -687,17 +749,38 @@ static IOReturn start(uint32_t what, bool own, const char **why) {
 		return ret;
 	}
 	g.rtpc.what = what;
+	g.rtpc.unloaded = false;
+	gTimerMs = g.rtpc.timerMs;
+	gOffMs = g.rtpc.offMs;
 	g.rtpc.nhiOff = g.rtpc.nhiOn = g.rtpc.xhcOff = g.rtpc.xhcOn = 0;
 	g.rtpc.entering = g.rtpc.hold = g.rtpc.moving = false;
-	gDpCame = gTbtCame = false;
+	gDpCame = gTbtCame = gChanged = false;
 	g.rtpc.epoch = g.powerEpoch;
 	g.rtpc.result = RtpcRunning;
 	for (uint32_t i = 0; i < gWatched && !own; i++)
 		logLine("rtpc: %s power state %u", gW[i].name, gW[i].first);
-	TBXLOG("rtpc: round %u starts%s, %u devices watched, %u USB ports. %s", what, own ? " by itself after a computer" : "", gWatched,
+	TBXLOG("rtpc: round %u starts%s, %u devices watched, %u USB ports. %s", what, own ? " by itself" : "", gWatched,
 	       gPorts, what & RtpcCut ? "The chip's power WILL be cut" : "No power is cut");
+	TBXLOG("rtpc: idle timer %u ms, %u ms without power", g.rtpc.lengthKnown ? gTimerMs : kAppleTimer, gOffMs);
 	thread_call_enter(gCall);
 	return kIOReturnSuccess;
+}
+
+// Under the claim: the round that runs keeps its times, and nobody waits for it here.
+static IOReturn setTime(volatile uint32_t &time, uint32_t ms, uint32_t most) {
+	if (ms < 500 || ms > most)
+		return kIOReturnBadArgument;
+	if (!claim())
+		return kIOReturnBusy;
+	time = ms;
+	unclaim();
+	return kIOReturnSuccess;
+}
+IOReturn rtpcSetTimer(uint32_t ms) {
+	return g.rtpc.lengthKnown ? setTime(g.rtpc.timerMs, ms, kAppleTimer) : kIOReturnUnsupported;
+}
+IOReturn rtpcSetOff(uint32_t ms) {
+	return setTime(g.rtpc.offMs, ms, 5000);
 }
 
 // debug.tbxrtpc
@@ -709,7 +792,11 @@ IOReturn rtpcTrial(uint32_t what) {
 // ---------------------------------------------------------------------------------------------
 // The cut by itself (on with -tbxrtpc; -tbxnoautocut or debug.tbxautocut = 0: off)
 //
-// A computer whose path the firmware set up leaves the chip "dirty". Once the connector is empty, the chip gets one cut.
+// A computer whose path the firmware set up leaves the chip "dirty": an X5 after a Linux computer comes up on lane 2 only.
+// A device does the same the other way round (2027-01-01): after an X5 a Linux computer, which comes in on HopID 8 as the X5
+// did, gets a link and a path, it hears us, and we hear nothing (2 of 2; fine after a cut; Windows comes in on 15). Few need
+// that and it costs 15 s after every device, so it is off unless asked for (debug.tbxcutdevice). What was there is noted all
+// the same: it may be asked for when the device is in, or out again. Once the connector is empty, the chip gets one cut.
 // Something that is plugged in sooner runs as it would without this (a disk perhaps on one lane); the chip stays dirty and
 // gets its cut when that is gone. The same for USB and DP: never while it is there. A system sleep with nothing plugged in resets the chip as well: seen at its register.
 // Everything that refuses a round on request refuses this one. A cut that fails by itself is the last one.
@@ -719,7 +806,7 @@ static void autoThread(thread_call_param_t, thread_call_param_t) {
 	static uint32_t asked = 0;
 	static uint64_t askedFor = 0;
 	Rtpc &r = g.rtpc;
-	if (!r.automatic || !r.dirty || r.stopped || g.shutdown || r.tbt != TbtGone) {
+	if (!r.automatic || !rtpcNeedsCut() || r.stopped || g.shutdown || r.tbt != TbtGone) {
 		r.waits = nullptr;                                 // the next partner that leaves asks again
 		return;
 	}
@@ -758,7 +845,7 @@ static void allocate() {
 }
 
 static void autoArm(uint32_t ms) {
-	if (!g.rtpc.on || !g.rtpc.automatic || !g.rtpc.dirty)
+	if (!g.rtpc.on || !g.rtpc.automatic || !rtpcNeedsCut())
 		return;
 	allocate();
 	if (!gAuto)
@@ -766,6 +853,24 @@ static void autoArm(uint32_t ms) {
 	uint64_t deadline;
 	clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
 	thread_call_enter_delayed(gAuto, deadline);
+}
+
+bool rtpcNeedsCut() {
+	return g.rtpc.dirty || (g.rtpc.devices && g.rtpc.device);
+}
+
+void rtpcDeviceSeen() {
+	g.rtpc.device = g.rtpc.on && g.bridge;                 // it matters to a computer's network only
+}
+
+IOReturn rtpcSetDevices(bool on) {
+	if (on && !(g.rtpc.on && g.bridge))
+		return kIOReturnUnsupported;
+	g.rtpc.devices = on;
+	TBXLOG("rtpc: and after a Thunderbolt device: %s", on ? "on" : "off");
+	if (g.rtpc.tbt == TbtGone)                             // out already
+		autoArm(1);
+	return kIOReturnSuccess;
 }
 
 void rtpcPathApproved() {
@@ -778,7 +883,7 @@ void rtpcPathApproved() {
 
 void rtpcChipSeen(uint32_t lc) {
 	if (lc == kLcFresh)                                    // no partner since it started: nothing to clean up
-		g.rtpc.dirty = false;
+		g.rtpc.dirty = g.rtpc.device = false;
 }
 
 void rtpcSetAutomatic(bool on) {
@@ -836,7 +941,7 @@ bool rtpcListen() {
 const char *rtpcAutoState() {
 	const Rtpc &r = g.rtpc;
 	return !r.automatic ? "off" : r.stopped ? "stopped" : r.phase > RtpcChecking && r.own ? "running" :
-	       !r.dirty ? "nothing to do" : r.tbt == TbtThere ? "when the connector is empty" :
+	       !rtpcNeedsCut() ? "nothing to do" : r.tbt == TbtThere ? "when the connector is empty" :
 	       r.tbt == TbtOther ? "when USB or DP is out" : r.tbt == TbtNone ? "after the next Thunderbolt device" : r.waits ? "waiting" : "soon";
 }
 

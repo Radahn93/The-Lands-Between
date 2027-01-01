@@ -10,7 +10,7 @@ security reports are taken seriously.
 | Version | Supported |
 |---|---|
 | 0.4.x, 0.3.x, 0.2.x | yes |
-| 0.1.0 | no, please update to 0.4.0 |
+| 0.1.0 | no, please update to 0.4.2 |
 | 0.1.0-pre.* | no (internal test builds) |
 
 ## What counts as a security issue
@@ -41,7 +41,7 @@ The Lands Between 提供的 TBICMBridge 是一个运行在 macOS 内核里的扩
 | 版本 | 是否支持 |
 |---|---|
 | 0.4.x、0.3.x、0.2.x | 是 |
-| 0.1.0 | 否，请升级到 0.4.0 |
+| 0.1.0 | 否，请升级到 0.4.2 |
 | 0.1.0-pre.* | 否（内部测试构建） |
 
 ### 哪些算安全问题

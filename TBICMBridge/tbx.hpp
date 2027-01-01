@@ -330,7 +330,8 @@ enum TrialBits : uint32_t {
 
 #define TBX_HAS_RTPC 1
 
-// 0.4.0, only with -tbxrtpc: the chip's power is cut by itself after a computer (-tbxnoautocut or debug.tbxautocut=0
+// 0.4.0, only with -tbxrtpc: the chip's power is cut by itself after a computer, and after a
+// Thunderbolt device too if debug.tbxcutdevice says so (-tbxnoautocut or debug.tbxautocut=0
 // switches that off), or on request (debug.tbxrtpc). See tbx_rtpc.cpp, and tbx_power.cpp for the power itself.
 enum RtpcWhat : uint32_t { RtpcUsb = 1, RtpcTbt = 2, RtpcAll = 3, RtpcCut = 4, RtpcLook = 8 };
 enum RtpcPhase : uint32_t { RtpcIdle = 0, RtpcChecking, RtpcUsbDown, RtpcTbtDown, RtpcBothDown, RtpcPowerOff, RtpcComingBack };
@@ -346,11 +347,17 @@ struct Rtpc {
 	volatile bool     entering {false};    // the timer runs: an NHIType3::sleep() with its byte set is ours, the ICM goes first
 	volatile bool     moving {false};      // right now, in that sleep: powerEpoch moves because of us
 	volatile bool     hold {false};        // the NHI sleeps: no handshake, no MMIO
+	volatile bool     unloaded {false};    // and the firmware confirmed in this round that it was unloaded before
+	bool              lengthKnown {false}; // see rtpcLengthKnown()
+	volatile uint32_t timerMs {2000};      // Apple's idle timer in our rounds; Apple's own value: 10 s
+	volatile uint32_t offMs {1000};        // the chip without power; if that is too short it goes up to 3 s by itself
 	volatile uint32_t epoch {0};           // powerEpoch as we left it
 	volatile uint32_t nhiOff {0}, nhiOn {0}, xhcOff {0}, xhcOn {0};
 	// the automatic cut
 	volatile bool     automatic {false};   // as soon as the hooks are there, unless -tbxnoautocut or the sysctl says no
 	volatile bool     dirty {false};       // a computer's path was approved since the chip last started
+	volatile bool     device {false};      // a Thunderbolt device was there since then
+	volatile bool     devices {false};     // debug.tbxcutdevice: a device is a reason for a cut as well; off as it comes
 	volatile bool     own {false};         // the round that runs was started by itself
 	volatile bool     leaving {false};     // the system is about to sleep, restart or switch off
 	volatile uint32_t events {0};          // Thunderbolt partners that came or went, ever
@@ -500,7 +507,7 @@ uint32_t nhiCaps();                                 // REG_CAPS, all ones withou
 void noteController(Controller *ctrl);
 void controllerStarting(Controller *ctrl);
 bool ensureIcmReady(const char *why);
-void icmBeforeSleep();
+bool icmBeforeSleep();                                       // true: the firmware confirmed both, save and unload
 bool icmSleepPending();
 void icmBeforeShutdown();
 void queueIcmEvent(const uint8_t *wire, uint32_t len);
@@ -531,6 +538,9 @@ bool plugAbsent(const uint32_t v[2]);
 
 // tbx_rtpc.cpp
 bool rtpcTimerKnown(const uint8_t *code);
+bool rtpcLengthKnown(const uint8_t *code);                  // the timer's length is where we take it to be
+IOReturn rtpcSetTimer(uint32_t ms);                         // for the next rounds: how long Apple's idle timer runs
+IOReturn rtpcSetOff(uint32_t ms);                           // and how long the power stays away
 bool rtpcWayBackKnown(const uint8_t *code);
 bool rtpcListen();                                          // to what the system says about sleep and shutdown
 void rtpcTbtEvent(bool there);                               // the firmware reported a Thunderbolt partner or its end
@@ -541,6 +551,9 @@ void rtpcNhiAwake();                                        // a wake scan begin
 void rtpcXhcPower(uint32_t on);                             // AppleUSBXHCIAR::callAcpiRtpcMethod()
 IOReturn rtpcTrial(uint32_t what);                          // RtpcWhat; starts a round and returns
 void rtpcPathApproved();                                    // the firmware set up a computer's path: the chip needs a cut later
+void rtpcDeviceSeen();                                      // a Thunderbolt device is there: a reason too, if asked for
+IOReturn rtpcSetDevices(bool on);                           // debug.tbxcutdevice; also for a device that is there or gone already
+bool rtpcNeedsCut();
 void rtpcChipSeen(uint32_t lc);                             // the link controller's register was read anyway
 void rtpcSetAutomatic(bool on);
 const char *rtpcAutoState();                                // for ioreg

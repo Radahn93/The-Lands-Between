@@ -34,7 +34,7 @@ body:
     id: versions
     attributes:
       label: TBICMBridge and Lilu versions / TBICMBridge 和 Lilu 版本
-      placeholder: e.g. TBICMBridge 0.4.0, Lilu 1.7.2
+      placeholder: e.g. TBICMBridge 0.4.2, Lilu 1.7.2
     validations:
       required: true
   - type: input

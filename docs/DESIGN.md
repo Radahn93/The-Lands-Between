@@ -196,7 +196,7 @@ every 10 s, at most 3 times.
 
 - Everything is resolved by symbol name; the translation path uses no structure offsets. The one exception in 0.3.0 is
   the list head of a command queue (§11): it is used only if the machine code of the function that owns it matches. 0.4.0 adds,
-  with `-tbxrtpc`, two flags of Apple's idle timer (§12), under the same condition.
+  with `-tbxrtpc`, two flags of Apple's idle timer (§12), and 0.4.2 the length of that timer, under the same condition.
 - Missing core symbols, failed allocations or failed routing: log one line, stay inactive.
 - Non-Alpine-Ridge NHI, ICM not enabled or not in CM mode: no handshake. Translation stays on as long
   as `ICM_EN` is set, and for the rest of the boot once it has been seen set. Apart from the EEPROM control
@@ -245,6 +245,7 @@ Published as the `TBICMBridge` dictionary on `IOThunderboltController`, every 5 
 | `Bridge`, `Bridge Peers`, `Bridge Path Up`, `Bridge Fast` | networking: switched on, computers the ICM reports, data path approved, `tbxfast` |
 | `Bridge …` (others, only with `-tbxbridge`) | networking counters: events, answers, UUID swaps, approvals, disconnects, lane resets, skipped binds and mapper searches |
 | `Auto Cut`, `Auto Cut Why`, `Auto Cuts`, `Chip Needs Cut` (only with `-tbxrtpc`) | chip reset: state, what it waits for, how many since the start, is one due |
+| `Cut After Device`, `Cut Timer`, `Cut Off Time` (only with `-tbxrtpc`) | chip reset: also after a Thunderbolt device, and the two times in ms |
 | `Lanes` (only with `-tbxbridge`) | what the two lanes of the connector did |
 | `Log` | last 256 lifecycle lines |
 | `Trace` | last 1024 packets (`-tbxdiag` / `-tbxdbg` only), decoded by `tools/tbxtrace.py` |
@@ -295,20 +296,27 @@ End-to-end flow control stays on for receiving, which keeps the peer from sendin
 Only with `-tbxrtpc`; `tbx_rtpc.cpp` decides and leads the drivers, `tbx_power.cpp` knows the power switch of the NUC8i5BEK.
 
 **Why.** After `APPROVE_XDOMAIN` for a Linux computer the chip trains the next device on its second lane only (the ICM reports `link 2`).
-Neither waiting nor idle drivers alone change that; a loss of power does.
+Neither waiting nor idle drivers alone change that; a loss of power does. The other way round, a Linux computer that comes after a
+Thunderbolt device is not heard: both lanes are up, the path is approved and the hop entries look right, it receives our frames, but none
+of its frames arrive. Linux sends on HopID 8, which the PCIe path of a device used before it; Windows sends on 15 and is not affected.
+That this is the reason is likely, but not proven. A loss of power cures it as well.
 
 **How a Mac does it.** With this chip both of Apple's drivers, for the NHI and for the chip's USB controller, call an ACPI method
 `RTPC(0)` when they are idle. The platform then takes the power away, and `RTPC(1)` comes before they use the chip again. The NUC has
 no such method, so the drivers never get that far. A round brings them there and does the platform's part:
 
-1. Check everything (see below). Put the chip's USB ports to sleep, and start Apple's own 10 s idle timer for the NHI.
+1. Check everything (see below). Put the chip's USB ports to sleep, and start Apple's own idle timer for the NHI,
+   shortened from 10 s to 2 s for this round. Its length is a field that Apple reads anew at every start of the timer; the old value is put
+   back before the drivers are woken.
 2. When Apple puts the NHI to sleep because of that timer, unload the ICM first, as in a system sleep.
 3. Wait until all PCI devices of the chip are in state 0. macOS has then saved their configuration.
-4. `\_SB.TBFP(0, 1)`: the board takes the power away. The link of the root port goes down after about 0.1 s. Wait 3 s.
+4. `\_SB.TBFP(0, 1)`: the board takes the power away. The link of the root port goes down after about 0.1 s, but never sooner than 10 s
+   after the last partner was unplugged: until then something else keeps the chip powered. Wait 1 s.
 5. `\_SB.TBFP(1, 1)`, wait for the link, 3 s for the firmware, and until the chip shows its ID again.
 6. Only then wake the drivers. macOS restores the configuration, and the ICM handshake runs as after a wake.
 
-**When by itself.** A path has been approved for a computer since the last reset, and the connector has been empty for 5 s. One reset
+**When by itself.** A path has been approved for a computer since the last reset (or, with `debug.tbxcutdevice=1`, a Thunderbolt device
+was there), and the connector has been empty for 5 s. One reset
 is enough. A sleep with an empty connector resets the chip as well; that is recognised by a register of the link controller, and no
 reset follows.
 
@@ -318,9 +326,9 @@ reset follows.
   an empty connector. With a plug in, the board powers the chip itself, so a cut would have no effect anyway.
 - `TBFP` or `TINI` missing, firmware settings for another root port, a power pin that is not an output, or that does not read as "on".
 - Code of Apple's idle timer that is not the known one.
-- The ICM not unloaded for this very sleep. Without that the plugin would not shake hands with the restarted firmware.
+- The ICM not unloaded for this very sleep, or its firmware not confirming that it was saved and unloaded. Without that the plugin would not shake hands with the restarted firmware.
 - The system going to sleep, restarting or shutting down. During a round the plugin gets the power and the drivers back first; the
   system waits up to 20 s for it.
 
-**If something goes wrong.** If the chip does not answer after the power is back, nothing is woken: a sleeping driver does not read a dead
+**If something goes wrong.** If the link controller's register shows afterwards that 1 s was too short, the reset is repeated with 3 s. If the chip does not answer after the power is back, nothing is woken: a sleeping driver does not read a dead
 chip. A reset that failed, or three rounds in a row that did not get to the cut, switch the automatic off until the next start.

@@ -397,6 +397,28 @@ does not.
 **What is left.** If the other computer restarts while connected, it returns with the same fault (Ubuntu) or does not log in again
 (Windows). With the plug in, the board powers the chip itself, so there is nothing the Mac can cut: the cable has to come out.
 
+### 9.9 Less waiting, and the other direction (0.4.2)
+
+**Where 23 seconds went.** 5 s until the connector counts as empty, 10 s of Apple's idle timer, 3 s without power, 3 s for the chip's firmware,
+and about 1.5 s for the drivers. The first and the fourth are needed. The length of Apple's timer turned out to be a field that is read
+anew at every start, so a round can shorten it and put it back.
+
+| Idle timer / without power | Connector usable after the unplug | Chip started afresh |
+|---|---|---|
+| 10 s / 3 s | 22.5 s | yes |
+| 2 s / 3 s | 17.2 s | yes |
+| 2 s / 1 s | 14.9 to 15.3 s | yes, each of 5 times after a computer |
+
+The estimate for the second line had been 14.6 s. The chip did not lose its power when it was told to, 7.2 s after the unplug, but only
+10.0 s after it. In a round that ran later, after a USB disk, it was off at once. In all earlier rounds the switch had come after 15 s, so
+nobody had seen it. About 15 s is therefore as short as this gets.
+
+**A fault found on the way.** For the last test Ubuntu was plugged in right after the X5, and could not reach the Mac. Its counters showed that
+it received what the Mac sent; the Mac had received nothing. A second try after the X5 failed the same way; after a reset it worked.
+It is the fault of 9.8 the other way round, and the same reset cures it. Because few people need that and everyone would have to wait after
+every unplug, Radahn93 decided that it stays off unless asked for. Radahn93 also suggested to recognise Linux when it is plugged in, and to
+decide then. It can be recognised within about 3 s, but with the plug in the power cannot be cut any more.
+
 ## 10. Audits
 
 **Audit 1 (pre.9)**: every source file re-read line by line. No crash or hardware write leak was found;
@@ -445,7 +467,7 @@ default so a normal user gets only counters and the lifecycle log.
   Information output, `lateSleep took … ms` in the system log.
 - **Symbols.** Every build lists its undefined symbols; each was matched against the exports of the
   kernel, Lilu and IOPCIFamily. 0.1.0 uses exactly the same 338 external symbols as the
-  hardware-tested pre.8; 0.2.4 adds two (`IOLockTryLock`, `version_major`), 0.3.0 one more (`memcmp`), 0.3.2 none, 0.4.0 fourteen.
+  hardware-tested pre.8; 0.2.4 adds two (`IOLockTryLock`, `version_major`), 0.3.0 one more (`memcmp`), 0.3.2 none, 0.4.0 fourteen, 0.4.2 none.
 - **Reproducible builds.** Two builds of the same source differ only in the linker-generated
   `LC_UUID`.
 - **Version rules.** `build.sh` fails if `OSBundleCompatibleVersion` exceeds `CFBundleVersion`, the
@@ -477,7 +499,7 @@ default so a normal user gets only counters and the lifecycle log.
 - Docks and daisy chains: the "hidden adapter" fix currently looks only at the host router.
 - Networking has been tested with one notebook only (Windows and Ubuntu). Open: another Mac, two peers at once, transfers of hours,
   and whether the firmware can bond both lanes between two computers.
-- Why the chip uses only its second lane after a Linux computer (9.8), and whether other boards can cut its power.
+- Why the chip uses only its second lane after a Linux computer (9.8), why a Linux computer is not heard after a Thunderbolt device (9.9), and whether other boards can cut its power.
 - Without flow control for sending, single connections can stall when several run in parallel to a slower peer.
 - Commands that Apple sends through a router's IECS mailbox are shadowed, not delivered; no side effect
   has been observed, but USB-C power-delivery behaviour is where to look if one appears.

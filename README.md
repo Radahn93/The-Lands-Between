@@ -15,7 +15,13 @@ stays in charge.
 > Experimental kernel extension, developed and tested on one machine. It patches Apple kernel code
 > at run time. Keep a known-good EFI on a USB stick before you try it.
 
-**New in 0.4.0** ([changelog](CHANGELOG.md)):
+**New in 0.4.2** ([changelog](CHANGELOG.md)):
+
+- **Shorter wait:** after another computer, the connector can be used again about 15 s after the unplug instead of 23 s.
+- **New switch for Linux:** a Linux computer plugged in right after a Thunderbolt device had a network in one direction only. A
+  [reset in between](#from-a-thunderbolt-device-to-a-linux-computer) cures that. Off by default.
+
+**Since 0.4.0:**
 
 - **Fixed:** after a Linux computer, the next Thunderbolt device came up on one lane only and could drop out again and again. The
   plugin now [resets the chip](#chip-reset-after-another-computer) by itself, without a sleep or a restart. Needs the boot-arg
@@ -151,28 +157,33 @@ Technical reference (hook table, translation rules, sleep sequence, boot-time in
 |---|---|
 | Machine | Intel NUC8i5BEK (Bean Canyon), SMBIOS `Macmini8,1` |
 | Controller | Alpine Ridge C 2C / JHL6340 (NHI `8086:15d9`) |
-| macOS | 26.7.5 (25G450) with 0.2.4, 0.3.0, 0.3.2 and 0.4.0; 15.8.3 (24H241) with 0.1.0. Both ship IOThunderboltFamily 9.3.3 and AppleThunderboltNHI 7.2.81, but the binaries differ |
+| macOS | 26.7.5 (25G450) with 0.2.4, 0.3.0, 0.3.2, 0.4.0 and 0.4.2; 15.8.3 (24H241) with 0.1.0. Both ship IOThunderboltFamily 9.3.3 and AppleThunderboltNHI 7.2.81, but the binaries differ |
 | Boot loader | OpenCore with Lilu 1.7.2 ([example config](examples/README.md)) |
 | Device | Samsung Portable SSD X5 (Thunderbolt 3) |
-| Other computer | a notebook with Thunderbolt 3, running Windows 10 (0.3.0, 0.4.0) or Ubuntu with Linux 7.0 (0.3.1, 0.3.2, 0.4.0) |
+| Other computer | a notebook with Thunderbolt 3, running Windows 10 (0.3.0, 0.4.0, 0.4.1) or Ubuntu with Linux 7.0 (0.3.1, 0.3.2, 0.4.0 to 0.4.2) |
 
-Verified on macOS 26.7.5 on 2026-12-31 with `-tbxbridge -tbxrtpc`, for the [chip reset](#chip-reset-after-another-computer) that is
-new in 0.4.0. The builds are internal ones made on the way. 0.4.0 itself has not been started yet, but it has the same machine code as
-0.3.11, and the code that switches the power has not changed since 0.3.8. "Fault" means that the X5 comes up on the second lane only:
+Verified on macOS 26.7.5 on 2026-12-31 and 2027-01-01 with `-tbxbridge -tbxrtpc`, for the
+[chip reset](#chip-reset-after-another-computer). Builds other than 0.4.2 are internal ones made on the way (0.4.0 has the same machine
+code as 0.3.11). "Fault" means that the X5 comes up on the second lane only:
 
 | Test | Build | Result |
 |---|---|---|
 | Ubuntu, then the X5 (fault), then a reset on request, then the X5 again | 0.3.8 | cured, 2 of 2: both lanes, no drop |
 | Ubuntu unplugged, nothing done by hand | 0.3.9 | the reset starts after 5 s, the connector is usable 23 s after the unplug, the X5 is fine |
+| the same with the shorter times | 0.4.1, 0.4.2 | the connector is usable 15 s after the unplug, the X5 is fine, 3 of 3 |
+| X5 unplugged, Ubuntu plugged in, no reset in between | 0.4.1 | both lanes, but the network works in one direction only, 2 of 2 |
+| the same with a reset in between | 0.4.2 | the network works both ways (one run) |
+| X5 unplugged, new switch off / on | 0.4.2 | off: no reset; on: reset after 5 s, the connector is usable after 15 s, the X5 is fine |
 | X5 plugged in 4 s after Ubuntu, before the reset | 0.3.9 | fault; 5 s after the X5 is unplugged the reset follows, then it is fine |
 | X5 plugged in while the power is off | 0.3.9 | fine |
 | sleep / wake, and restart of the Mac, asked for during a reset | 0.3.9 | fine; the sleep waits 4.4 s |
 | Ubuntu plugged in again after a reset | 0.3.10 | network back: 12.9 to 13.3 Gb/s out, 10.1 to 10.2 Gb/s in |
 | USB SSD plugged in after Ubuntu | 0.3.11 | no reset while it is in; 5 s after it is out the reset follows, the X5 is fine |
-| Windows 10 unplugged | 0.3.11 | reset as expected, 3 of 3 |
+| Windows 10 unplugged | 0.3.11, 0.4.1 | reset as expected, 7 of 7 |
 
 Not tested: the reset with a display on the connector, on another board than this NUC's, or on another macOS than 26.7.5; a sleep of
-several hours after it.
+several hours after it. With the shorter times of 0.4.2 also not repeated: a sleep or a restart of the Mac during the reset, and a
+computer that had restarted while connected.
 
 Verified on macOS 26.7.5 with 0.3.2 and with 0.3.1, the internal build before it, always with `-tbxbridge` set:
 
@@ -257,7 +268,8 @@ connected, the network does not come back:
 | Windows 10 | the link stays, but Windows does not log in again | unplugging alone does not help: restart Windows once more without the cable, then plug in |
 
 **If the other computer runs Linux, add `-tbxrtpc` as well.** Otherwise the next Thunderbolt device may come up on one lane only, see
-[Chip reset after another computer](#chip-reset-after-another-computer).
+[Chip reset after another computer](#chip-reset-after-another-computer). And if a Thunderbolt device was plugged in before it, read
+[From a Thunderbolt device to a Linux computer](#from-a-thunderbolt-device-to-a-linux-computer).
 
 **Large packets.** macOS uses 1500-byte packets on the bridge, which held Windows → Mac at 2 Gb/s. Windows uses 65522.
 To raise the Mac's side at every start:
@@ -277,22 +289,23 @@ side.
 
 ## Chip reset after another computer
 
-New in 0.4.0, switched on with the boot-arg `-tbxrtpc` in addition to `-tbxbridge`. **Only for the NUC8i5BEK so far.**
+Since 0.4.0, switched on with the boot-arg `-tbxrtpc` in addition to `-tbxbridge`. **Only for the NUC8i5BEK so far.**
 
 **The problem.** After the firmware has set up a network path to a Linux computer, the chip brings up the next Thunderbolt device on
 its second lane only: the Samsung X5 then runs on one lane and may drop out again and again. It happened every time we tried it
 with Ubuntu, also with 0.3.2. It did not happen after Windows. Waiting does not help; a restart of the Mac with an empty
 connector does. Why the chip does this is not known.
 
-**What 0.4.0 does.** Once the other computer is unplugged and the connector has been empty for 5 s, Apple's drivers are brought to
-their idle state, the chip's power is cut for 3 s, and everything comes back. No sleep, no restart. The connector can be
-used again about 23 s after the unplug, or about 40 s if the other computer had restarted while connected. Anything plugged in a
-little too early is not disturbed; the reset then follows when it is out again.
+**What the plugin does.** Once the other computer is unplugged and the connector has been empty for 5 s, Apple's drivers are brought to
+their idle state, the chip's power is cut for 1 s, and everything comes back. No sleep, no restart. The connector can be
+used again about 15 s after the unplug (0.4.0: 23 s). If the other computer had restarted while connected, it took about 40 s with 0.4.0;
+with 0.4.2 that has not been measured. Anything plugged in a little too early is not disturbed; the reset then follows when it is out
+again. Should 1 s ever be too short for the chip to start afresh, the plugin notices and repeats the reset with 3 s.
 
 **When it does not act.**
 
 - Never while anything is plugged in, be it Thunderbolt, USB or a display. After USB or a display it waits until that is out.
-- Never after disks alone: only a computer with an approved network path counts.
+- Never after Thunderbolt devices alone, unless you ask for it (see below): only a computer with an approved network path counts.
 - Never if the firmware's methods, its settings, the power pin or Apple's drivers are not the known ones. Then it only says so
   in the log.
 - After a reset that failed it stays off until the next start of the Mac.
@@ -305,6 +318,24 @@ sudo python3 tools/rtpc.py look
 
 `python3 tools/rtpc.py status` shows what the reset is doing. `sudo python3 tools/rtpc.py off` switches it off until the next start, the
 boot-arg `-tbxnoautocut` permanently. How it works: [docs/DESIGN.md](docs/DESIGN.md#12-chip-reset).
+
+### From a Thunderbolt device to a Linux computer
+
+**The problem.** It is the same kind of fault the other way round. If a Linux computer is plugged in after a Thunderbolt device, without a
+reset or a restart of the Mac in between, both lanes come up and the network connects, but it works in one direction only: Linux receives
+what the Mac sends, the Mac receives nothing. It happened both times we tried it with the X5 and then Ubuntu. It was found with 0.4.1; 0.4.0
+has the same networking code. Windows is not affected.
+
+**What to do.** A reset in between cures it. Few people need that, and it would cost everyone about 15 s after every unplug, so it is a
+switch that is **off by default** (0.4.2 or later, with `-tbxbridge -tbxrtpc`):
+
+```bash
+sudo python3 tools/rtpc.py device on
+```
+
+Then unplug the device, wait about 15 s, and plug in the Linux computer. The switch may be turned on while the device is plugged in, or
+when it is out already. It lasts until the next start of the Mac; `device off` ends it sooner. The plugin cannot decide this by itself once
+the computer is plugged in: with a plug in, the board powers the chip, and there is nothing the Mac can cut.
 
 ## Speed
 
@@ -451,7 +482,7 @@ GitHub Actions builds every push and attaches the zip to a release when a `v*` t
 ([`.github/workflows/build.yml`](.github/workflows/build.yml)).
 
 ```bash
-./tests/run.sh                                      # 337 checks in user space, no kext is loaded
+./tests/run.sh                                      # 373 checks in user space, no kext is loaded
 python3 tools/check26.py <kext binary> <BootKC> <Lilu binary>   # symbols against a kernel collection
 ```
 
@@ -478,7 +509,7 @@ tools/                collect.sh (report), tbxtrace.py (trace decoder), kcextrac
                       check26.py (symbol check against a macOS build)
                       networking: peer.py (state), speed.py (speed test), bridge-mtu.sh (large packets at every start),
                       xdtrace.py / ringtrace.py / cpuprofile.py (Apple's trace points, ring use, kernel profile; need sudo)
-                      chip reset: rtpc.py (state, on/off, on request)
+                      chip reset: rtpc.py (state, on/off, on request, after devices)
 docs/                 METHOD (guide to a kext of your own), DEVELOPMENT (how this one was built), DESIGN (technical reference),
                       English and Chinese
 examples/             MyWatch (starting point for your own kext), OpenCore snippet and the test machine's config.plist

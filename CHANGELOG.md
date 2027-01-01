@@ -9,7 +9,34 @@ All notable changes to this project are documented here. Version numbers are tho
 `0.1.0` is the first public release. Everything before it is listed as `0.1.0-pre.N`: these were
 internal test builds made while the driver was being developed on the test machine and were never
 published as downloads. The same goes for 0.2.2 and 0.2.3, whose changes are part of 0.2.4, for 0.3.1, which is part of
-0.3.2, and for 0.3.3 to 0.3.11, which are part of 0.4.0. The reasoning behind each step is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+0.3.2, for 0.3.3 to 0.3.11, which are part of 0.4.0, and for 0.4.1, which is part of 0.4.2. The reasoning behind each step is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+
+## 0.4.2 — 2027-01-01
+
+Shortens the chip reset from about 23 s to about 15 s, and can do it after a Thunderbolt device as well, for a Linux computer that is
+plugged in next. Includes the internal build 0.4.1. Everything here only matters with `-tbxrtpc`, on the NUC8i5BEK.
+
+### Changed
+- **The connector can be used again about 15 s after another computer is unplugged, instead of 23 s.** For its own rounds the plugin
+  shortens Apple's idle timer from 10 s to 2 s and puts Apple's value back afterwards, and the chip stays without power for 1 s instead
+  of 3 s. If 1 s was not enough for the chip to start afresh, the plugin notices, repeats the reset with 3 s and keeps that until the
+  next start of the Mac. Less than about 15 s is not possible this way: the chip keeps its power until 10 s after the unplug.
+- Right before the power is cut, two more checks: the chip's firmware must have confirmed that it was saved and unloaded, and USB, displays
+  and Thunderbolt are looked at once more.
+- The start-up log no longer calls Thunderbolt networking experimental.
+
+### Added
+- **A switch for going from a Thunderbolt device to a Linux computer**, off by default: `sudo python3 tools/rtpc.py device on`. Without a
+  reset in between, the network of that computer works in one direction only: the Mac receives nothing. Found with 0.4.1, and 0.4.0 has
+  the same networking code. Windows is not affected. See the
+  [README](README.md#from-a-thunderbolt-device-to-a-linux-computer).
+- sysctls `debug.tbxcutdevice` (that switch), `debug.tbxcuttimer` and `debug.tbxcutoff` (the two times in ms, until the next start), and
+  `Cut After Device`, `Cut Timer` and `Cut Off Time` in the IORegistry.
+- 36 more checks in `tests/`, 373 in all.
+
+### Known limits
+- With the shorter times, a sleep or a restart of the Mac during a reset, and a computer that had restarted while connected, have only
+  been tested in the simulation. On hardware they were tested with the longer ones.
 
 ## 0.4.0 — 2026-12-31
 

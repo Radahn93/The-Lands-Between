@@ -4,6 +4,9 @@
     python3 tools/rtpc.py status       what the automatic reset is doing; only reads
     sudo python3 tools/rtpc.py look    can the power switch of this board be used? Only reads, anything may be plugged in
     sudo python3 tools/rtpc.py off     no automatic reset until the next start of the Mac ("on" switches it on again)
+    sudo python3 tools/rtpc.py device on
+                                       0.4.2 or later: reset after a Thunderbolt device as well, for a Linux computer that is
+                                       plugged in after it. Off by default, lasts until the next start ("device off")
     sudo python3 tools/rtpc.py cut     one reset now. The connector has to be empty: no Thunderbolt, USB or DisplayPort"""
 import plistlib, subprocess, sys, time
 
@@ -26,20 +29,22 @@ def status():
     if 'Auto Cut' not in d:
         sys.exit('TBICMBridge 0.4.0 or later with the boot-arg -tbxrtpc is not running here')
     why = f" ({d['Auto Cut Why']})" if 'Auto Cut Why' in d else ''
-    return f"automatic reset: {d['Auto Cut']}{why}; done since the start of the Mac: {d['Auto Cuts']}"
+    after = f"; after a Thunderbolt device as well: {'on' if d['Cut After Device'] else 'off'}" if 'Cut After Device' in d else ''
+    return f"automatic reset: {d['Auto Cut']}{why}; done since the start of the Mac: {d['Auto Cuts']}{after}"
 
 
 def main(argv):
-    if len(argv) != 2 or argv[1] not in ('status', 'look', 'on', 'off', 'cut'):
+    device = len(argv) == 3 and argv[1] == 'device' and argv[2] in ('on', 'off')
+    if not device and (len(argv) != 2 or argv[1] not in ('status', 'look', 'on', 'off', 'cut')):
         print(__doc__)
         return 2
     what = argv[1]
     print(status())
     if what == 'status':
         return 0
-    if what in ('on', 'off'):
-        r = sysctl(f'debug.tbxautocut={int(what == "on")}')
-        print(r.stderr.strip() or 'now: ' + what)
+    if device or what in ('on', 'off'):
+        r = sysctl(f'debug.{"tbxcutdevice" if device else "tbxautocut"}={int(argv[-1] == "on")}')
+        print(r.stderr.strip() or 'now: ' + ' '.join(argv[1:]))
         return r.returncode
     seen = set(map(str, driver()['Log']))
 

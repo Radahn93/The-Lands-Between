@@ -488,6 +488,32 @@ static int autoSysctl SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug, OID_AUTO, tbxautocut, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, autoSysctl, "I",
             "TBICMBridge: cut the chip's power by itself once the connector is empty after a computer (1 on, 0 off)");
+// An X5 -> a Linux computer needs a cut in between, an X5 alone does not: so only if asked for.
+static int deviceSysctl SYSCTL_HANDLER_ARGS {
+	int v = g.rtpc.devices;
+	const int e = sysctl_handle_int(oidp, &v, 0, req);
+	if (e || !req->newptr)
+		return e;
+	const IOReturn r = v == 0 || v == 1 ? rtpcSetDevices(v) : kIOReturnBadArgument;
+	schedulePublish();
+	return r == kIOReturnSuccess ? 0 : r == kIOReturnBadArgument ? EINVAL : ENOTSUP;
+}
+SYSCTL_PROC(_debug, OID_AUTO, tbxcutdevice, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, deviceSysctl, "I",
+            "TBICMBridge: the automatic cut after a Thunderbolt device as well, before a Linux computer (1 on, 0 off)");
+// How long the two long waits of a round are, in ms. Refused while one runs.
+static int timeSysctl SYSCTL_HANDLER_ARGS {
+	int v = (int)(arg2 ? g.rtpc.offMs : g.rtpc.timerMs);
+	const int e = sysctl_handle_int(oidp, &v, 0, req);
+	if (e || !req->newptr)
+		return e;
+	const IOReturn r = v < 0 ? kIOReturnBadArgument : arg2 ? rtpcSetOff((uint32_t)v) : rtpcSetTimer((uint32_t)v);
+	schedulePublish();
+	return r == kIOReturnSuccess ? 0 : r == kIOReturnBadArgument ? EINVAL : r == kIOReturnBusy ? EBUSY : ENOTSUP;
+}
+SYSCTL_PROC(_debug, OID_AUTO, tbxcuttimer, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, timeSysctl, "I",
+            "TBICMBridge: Apple's idle timer in a round, ms (500-10000)");
+SYSCTL_PROC(_debug, OID_AUTO, tbxcutoff, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 1, timeSysctl, "I",
+            "TBICMBridge: how long the chip is without power, ms (500-5000)");
 SYSCTL_PROC(_debug, OID_AUTO, tbxtrial, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, trialSysctl, "I",
             "TBICMBridge: what is done differently for the next computer");
 SYSCTL_PROC(_debug, OID_AUTO, tbxsnap, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, snapSysctl, "I",
@@ -813,6 +839,9 @@ static void onNHILoaded(KernelPatcher &patcher, size_t index, mach_vm_address_t 
 			g.fn.nhiStartPowerSavingsTimer = nullptr;
 			g.fn.nhiExitPowerSavings = nullptr;
 		}
+		g.rtpc.lengthKnown = rtpcLengthKnown(reinterpret_cast<const uint8_t *>(g.fn.nhiStartPowerSavingsTimer));
+		if (!g.rtpc.lengthKnown)
+			g.rtpc.timerMs = 10000;            // Apple's own then
 		TBXLOG("rtpc: Thunderbolt side %s", g.rtpc.nhiHook && g.fn.nhiStartPowerSavingsTimer ? "ready" : "NOT available (unknown driver)");
 	}
 	TBXLOG("AppleThunderboltNHI loaded (index %lu): GO2SX %s, sleep diagnostics %s", index,
@@ -942,7 +971,7 @@ static void onIOTBFLoaded(void *, KernelPatcher &patcher, size_t index, mach_vm_
 			sysctl_register_oid(&sysctl__debug_tbxsnap);
 			sysctl_register_oid(&sysctl__debug_tbxsnapdata);
 		}
-		TBXLOG("Thunderbolt networking (-tbxbridge, experimental): %s", ok ? "on" : "not available, off");
+		TBXLOG("Thunderbolt networking (-tbxbridge): %s", ok ? "on" : "not available, off");
 	}
 	if (g.diag) {
 		g.kcSlide = (uint64_t)g.fn.cpCompleteCommand -
@@ -976,6 +1005,9 @@ static void onIOTBFLoaded(void *, KernelPatcher &patcher, size_t index, mach_vm_
 		}
 		sysctl_register_oid(&sysctl__debug_tbxrtpc);
 		sysctl_register_oid(&sysctl__debug_tbxautocut);
+		sysctl_register_oid(&sysctl__debug_tbxcutdevice);
+		sysctl_register_oid(&sysctl__debug_tbxcuttimer);
+		sysctl_register_oid(&sysctl__debug_tbxcutoff);
 		TBXLOG("rtpc: power cut by itself after a computer: %s", g.rtpc.automatic ? "on" : "off");
 	}
 	g.hooksReady = true;

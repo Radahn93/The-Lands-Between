@@ -550,9 +550,10 @@ static void dropEvents() {
 	IOSimpleLockUnlock(g.lock);
 }
 
-void icmBeforeSleep() {
+bool icmBeforeSleep() {
 	if (!g.icmLock)
-		return;
+		return false;
+	bool confirmed = false;
 	g.goingDown = true;
 	if (!g.rtpc.hold)
 		g.rtpc.tbt = TbtNone;                     // a system sleep resets the chip: nothing left to try it on
@@ -572,6 +573,7 @@ void icmBeforeSleep() {
 		uint32_t in1 = mmioRead(REG_INMAIL_CMD);
 		IOReturn r2 = mailbox(NHI_MAILBOX_DRV_UNLOADS, 0);
 		uint32_t in2 = mmioRead(REG_INMAIL_CMD);
+		confirmed = r1 == kIOReturnSuccess && r2 == kIOReturnSuccess;
 		g.icmState = IcmState::Unloaded;
 		TBXLOG("sleep: SAVE_DEVS 0x%x DRV_UNLOADS 0x%x (before: FW_STS %08x INMAIL %08x OUTMAIL %08x; "
 		       "INMAIL after %08x / %08x)", r1, r2, fw0, in0, out0, in1, in2);
@@ -589,6 +591,7 @@ void icmBeforeSleep() {
 	g.goingDown = false;
 	if (g.mode)
 		scheduleKick(15000);
+	return confirmed;
 }
 
 void icmBeforeShutdown() {
@@ -1004,6 +1007,8 @@ static void eventThread(thread_call_param_t, thread_call_param_t) {
 				       !!(li & ICM_LINK_INFO_APPROVED), !!(li & ICM_LINK_INFO_REJECTED), !!(li & ICM_LINK_INFO_BOOT),
 				       e->connection_key, e->connection_id);
 				rtpcTbtEvent(true);
+				if (!(li & ICM_LINK_INFO_REJECTED))
+					rtpcDeviceSeen();
 				laneNote("device connected, link %u depth %u", li & ICM_LINK_INFO_LINK_MASK,
 				         (li & ICM_LINK_INFO_DEPTH_MASK) >> ICM_LINK_INFO_DEPTH_SHIFT);
 				// Before DRIVER_READY the ICM approved devices by itself. In SL1 it now waits for us;
@@ -1492,7 +1497,10 @@ static void publishThread(thread_call_param_t, thread_call_param_t) {
 		if (const char *why = g.rtpc.stopped ? g.rtpc.stopped : g.rtpc.waits)
 			setStr(d, "Auto Cut Why", why);
 		setNum(d, "Auto Cuts", g.rtpc.cuts);
-		setNum(d, "Chip Needs Cut", g.rtpc.dirty);
+		setNum(d, "Chip Needs Cut", rtpcNeedsCut());
+		setNum(d, "Cut After Device", g.rtpc.devices);
+		setNum(d, "Cut Timer", g.rtpc.timerMs);
+		setNum(d, "Cut Off Time", g.rtpc.offMs);
 	}
 	setNum(d, "Bridge", g.bridge);
 	if (g.bridge) {
