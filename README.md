@@ -11,9 +11,6 @@ English | [简体中文](README.zh-CN.md)
 stack run on an Intel Alpine Ridge controller while the controller's firmware connection manager (ICM)
 stays in charge.
 
-Your hardware is a different one? How this was found and built is written up as a guide you can follow:
-[Make it your own](docs/METHOD.md).
-
 > [!WARNING]
 > Experimental kernel extension, developed and tested on one machine. It patches Apple kernel code
 > at run time. Keep a known-good EFI on a USB stick before you try it.
@@ -33,7 +30,6 @@ Your hardware is a different one? How this was found and built is written up as 
 - [The idea: translate, don't take over](#the-idea-translate-dont-take-over)
 - [The direction came from a person](#the-direction-came-from-a-person)
 - [Development approach](#development-approach)
-- [Make it your own](#make-it-your-own)
 - [Status](#status)
 - [Thunderbolt networking](#thunderbolt-networking)
 - [Chip reset after another computer](#chip-reset-after-another-computer)
@@ -106,7 +102,6 @@ The code here was written by an AI. What it should do, and the ideas that decide
 | **Cut the controller's power, but let the plugin know, and tell Apple's drivers gently,** the way a Mac does it with the ACPI method `RTPC`. Only from the Mac's side, without touching the other computer | the [chip reset](#chip-reset-after-another-computer): Apple's drivers are led to the point where a Mac would call `RTPC`, and only then does the power go |
 | **First prove that a restart cures the fault,** before any code is written for it | the test that showed that the chip only needs a fresh start |
 | **Only for Thunderbolt.** A USB device or a display on the same connector must never lose its power | the strictest rule of the reset. Radahn93 also noticed that the fault was still there after a USB disk, so the reset now follows once the disk is out |
-| **Share the method, not only the result** | [Make it your own](#make-it-your-own) |
 
 Claude turned these directions into a driver: it found the functions in Apple's binaries, worked out the protocol, wrote the code, the
 tests and the documents, and audited them. The idea of a kext that only translates goes back to nullmoth's nvidia-macos-driver.
@@ -149,19 +144,6 @@ hypothesis at a time. The full account, with every test round, is in
 
 Technical reference (hook table, translation rules, sleep sequence, boot-time injection chain):
 [docs/DESIGN.md](docs/DESIGN.md).
-
-## Make it your own
-
-This kext fits one computer; the way to it fits many. [docs/METHOD.md](docs/METHOD.md) is a guide for finding out why an Apple
-driver stops on *your* hardware and for turning the answer into a kext of your own:
-
-- which results belong to this NUC and which do not;
-- the idea behind it: find the assumption that is wrong on your hardware, and make it true with the least change;
-- ten steps from "it does not work" to a checked driver, with the commands;
-- [`examples/MyWatch`](examples/MyWatch/MyWatch.cpp), a small kext that only watches, as a starting point;
-- the wrong turns, how we worked with an AI, and a sheet for test rounds.
-
-The code is under the BSD 3-Clause licence: take what you need, keep the copyright notice, and tell us what you found.
 
 ## Status
 
