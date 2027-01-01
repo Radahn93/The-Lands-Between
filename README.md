@@ -20,8 +20,9 @@ Your hardware is a different one? How this was found and built is written up as 
 
 **New in 0.4.0** ([changelog](CHANGELOG.md)):
 
-- **Fixed:** after a Linux computer, the next Thunderbolt device came up on one lane only and could drop out again and again. The plugin now
-  [resets the chip](#chip-reset-after-another-computer) by itself, without a sleep or a restart. Needs the boot-arg `-tbxrtpc`, NUC8i5BEK only.
+- **Fixed:** after a Linux computer, the next Thunderbolt device came up on one lane only and could drop out again and again. The
+  plugin now [resets the chip](#chip-reset-after-another-computer) by itself, without a sleep or a restart. Needs the boot-arg
+  `-tbxrtpc`, NUC8i5BEK only.
 - [Thunderbolt networking](#thunderbolt-networking) is a regular feature now. It still needs the boot-arg `-tbxbridge`.
 - **Known limit:** unplug the cable before the *other* computer restarts, otherwise the network does not come back.
 
@@ -30,6 +31,7 @@ Your hardware is a different one? How this was found and built is written up as 
 - [Why "The Lands Between"](#why-the-lands-between)
 - [The problem](#the-problem)
 - [The idea: translate, don't take over](#the-idea-translate-dont-take-over)
+- [The direction came from a person](#the-direction-came-from-a-person)
 - [Development approach](#development-approach)
 - [Make it your own](#make-it-your-own)
 - [Status](#status)
@@ -91,6 +93,23 @@ flowchart LR
 ```
 
 Tunnels stay with the ICM. PCIe hot-plug keeps going through your existing ACPI hot-plug setup.
+
+## The direction came from a person
+
+The code here was written by an AI. What it should do, and the ideas that decided the outcome, came from
+[Radahn93](https://github.com/Radahn93), who owns the machine and ran every test on it:
+
+| The direction Radahn93 set | What became of it |
+|---|---|
+| **Let both managers live.** Neither switch the ICM firmware off nor let Apple's software manager take over. Hook the functions through which Apple's driver sends and receives its control packets: reads go to the hardware, writes into a shadow copy, tunnels stay with the ICM, and its plug events are translated for Apple. The two must not disturb each other on the channel they share | the whole kext: [the idea](#the-idea-translate-dont-take-over) above and the two hooks that see every packet. ICM commands ride on Apple's own command objects, so both sides use one queue |
+| **Networking between two computers** as the next goal, and later the question whether the low speed was the driver's fault | [Thunderbolt networking](#thunderbolt-networking) on the same principle, with Apple's own driver. For sending it was: 11.9 became 15.3 Gb/s (UDP) |
+| **Cut the controller's power, but let the plugin know, and tell Apple's drivers gently,** the way a Mac does it with the ACPI method `RTPC`. Only from the Mac's side, without touching the other computer | the [chip reset](#chip-reset-after-another-computer): Apple's drivers are led to the point where a Mac would call `RTPC`, and only then does the power go |
+| **First prove that a restart cures the fault,** before any code is written for it | the test that showed that the chip only needs a fresh start |
+| **Only for Thunderbolt.** A USB device or a display on the same connector must never lose its power | the strictest rule of the reset. Radahn93 also noticed that the fault was still there after a USB disk, so the reset now follows once the disk is out |
+| **Share the method, not only the result** | [Make it your own](#make-it-your-own) |
+
+Claude turned these directions into a driver: it found the functions in Apple's binaries, worked out the protocol, wrote the code, the
+tests and the documents, and audited them. The idea of a kext that only translates goes back to nullmoth's nvidia-macos-driver.
 
 ## Development approach
 
@@ -494,8 +513,9 @@ Chinese. Please read [CONTRIBUTING.md](CONTRIBUTING.md) first. Security issues g
 ## Credits
 
 - Built by [Radahn93](https://github.com/Radahn93) together with Claude, Anthropic's AI model:
-  Radahn93 set the direction and tested every build on real hardware; Claude did the reverse
-  engineering, wrote the code and the documentation, and ran the audits.
+  Radahn93 set the direction, proposed the translation between the two managers and the power cut of the controller, and tested every
+  build on real hardware ([more](#the-direction-came-from-a-person)); Claude did the reverse engineering, wrote the code and the
+  documentation, and ran the audits.
 - [Lilu](https://github.com/acidanthera/Lilu) and [MacKernelSDK](https://github.com/acidanthera/MacKernelSDK) by acidanthera.
 - The Linux `drivers/thunderbolt` ICM driver and `drivers/net/thunderbolt`, used as the protocol reference (no code copied).
 - [OpenUSB4](https://github.com/yuanshuai2017/OpenUSB4), whose notes on networking with the same NUC were compared with

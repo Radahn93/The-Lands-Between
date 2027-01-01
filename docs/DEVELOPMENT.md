@@ -43,7 +43,7 @@ They are for orientation only; the driver resolves everything by symbol name.
 **Symptom.** System Information said *"Thunderbolt/USB4: No drivers are loaded"*. PCIe hot-plug and
 sleep on the Thunderbolt port already worked, thanks to the ICM plus ACPI hot-plug.
 
-**Goal.** A translation-only kext, in the spirit of nullmoth's nvidia-macos-driver: hook the
+**Goal.** The plan came from Radahn93: a translation-only kext, in the spirit of nullmoth's nvidia-macos-driver. Hook the
 functions through which Apple's driver sends and receives control packets, and
 
 - pass reads to the real hardware;
@@ -370,8 +370,10 @@ came up on the second lane only and dropped out again and again. It took the int
 router for a comparison; nine rounds did not find the cause. What was certain: it takes an approved network path, waiting 160 s
 does not help, and a restart of the Mac with an empty connector does. Why the chip does it is still not known.
 
-**From a restart to a power cut.** A restart helps because the chip starts afresh, so the question became whether it can do that while
-macOS runs. Disassembly showed that Apple's drivers already know how to let go of this chip: they call `RTPC`, which a Mac has and the NUC
+**From a restart to a power cut.** Comparing registers had led nowhere, and the way out was a different question. Radahn93 asked whether the
+fault could be cured from the Mac's side alone by cutting the controller's power, with the plugin knowing about it and telling Apple's
+drivers gently, the way a Mac does it with the ACPI method `RTPC`. Before any code was written, a restart with an empty connector showed
+that a fresh start is all the chip needs. Disassembly showed that Apple's drivers already know how to let go of this chip: they call `RTPC`, which a Mac has and the NUC
 does not.
 
 | Build | What was tried | Result |
